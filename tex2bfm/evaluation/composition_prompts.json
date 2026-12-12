@@ -1,0 +1,236 @@
+{
+  "raise_right_walk_forward": {
+    "a_then_b": [
+      "A person raises their right hand above their head and then walks forward.",
+      [
+        "raise_right",
+        "walk_forward"
+      ]
+    ],
+    "b_then_a": [
+      "A person walks forward and then raises their right hand above their head.",
+      [
+        "walk_forward",
+        "raise_right"
+      ]
+    ]
+  },
+  "raise_left_walk_forward": {
+    "a_then_b": [
+      "A person raises their left hand above their head and then walks forward.",
+      [
+        "raise_left",
+        "walk_forward"
+      ]
+    ],
+    "b_then_a": [
+      "A person walks forward and then raises their left hand above their head.",
+      [
+        "walk_forward",
+        "raise_left"
+      ]
+    ]
+  },
+  "raise_right_walk_backward": {
+    "a_then_b": [
+      "A person raises their right hand above their head and then walks backward.",
+      [
+        "raise_right",
+        "walk_backward"
+      ]
+    ],
+    "b_then_a": [
+      "A person walks backward and then raises their right hand above their head.",
+      [
+        "walk_backward",
+        "raise_right"
+      ]
+    ]
+  },
+  "raise_left_walk_backward": {
+    "a_then_b": [
+      "A person raises their left hand above their head and then walks backward.",
+      [
+        "raise_left",
+        "walk_backward"
+      ]
+    ],
+    "b_then_a": [
+      "A person walks backward and then raises their left hand above their head.",
+      [
+        "walk_backward",
+        "raise_left"
+      ]
+    ]
+  },
+  "bend_walk_forward": {
+    "a_then_b": [
+      "A person bends down and straightens up and then walks forward.",
+      [
+        "bend",
+        "walk_forward"
+      ]
+    ],
+    "b_then_a": [
+      "A person walks forward and then bends down and straightens up.",
+      [
+        "walk_forward",
+        "bend"
+      ]
+    ]
+  },
+  "bend_walk_backward": {
+    "a_then_b": [
+      "A person bends down and straightens up and then walks backward.",
+      [
+        "bend",
+        "walk_backward"
+      ]
+    ],
+    "b_then_a": [
+      "A person walks backward and then bends down and straightens up.",
+      [
+        "walk_backward",
+        "bend"
+      ]
+    ]
+  },
+  "bend_raise_right": {
+    "a_then_b": [
+      "A person bends down and straightens up and then raises their right hand above their head.",
+      [
+        "bend",
+        "raise_right"
+      ]
+    ],
+    "b_then_a": [
+      "A person raises their right hand above their head and then bends down and straightens up.",
+      [
+        "raise_right",
+        "bend"
+      ]
+    ]
+  },
+  "bend_raise_left": {
+    "a_then_b": [
+      "A person bends down and straightens up and then raises their left hand above their head.",
+      [
+        "bend",
+        "raise_left"
+      ]
+    ],
+    "b_then_a": [
+      "A person raises their left hand above their head and then bends down and straightens up.",
+      [
+        "raise_left",
+        "bend"
+      ]
+    ]
+  },
+  "raise_left_raise_right": {
+    "a_then_b": [
+      "A person raises their left hand above their head and then raises their right hand above their head.",
+      [
+        "raise_left",
+        "raise_right"
+      ]
+    ],
+    "b_then_a": [
+      "A person raises their right hand above their head and then raises their left hand above their head.",
+      [
+        "raise_right",
+        "raise_left"
+      ]
+    ]
+  },
+  "raise_right_walk_forward_paraphrase": {
+    "a_then_b": [
+      "After a person has lifted their right hand overhead, they takes a few steps forward.",
+      [
+        "raise_right",
+        "walk_forward"
+      ]
+    ],
+    "b_then_a": [
+      "After a person has walked forward, they lifts their right hand overhead.",
+      [
+        "walk_forward",
+        "raise_right"
+      ]
+    ]
+  },
+  "raise_left_walk_backward_paraphrase": {
+    "a_then_b": [
+      "After a person has lifted their left hand overhead, they takes a few steps backward.",
+      [
+        "raise_left",
+        "walk_backward"
+      ]
+    ],
+    "b_then_a": [
+      "After a person has walked backward, they lifts their left hand overhead.",
+      [
+        "walk_backward",
+        "raise_left"
+      ]
+    ]
+  },
+  "bend_walk_forward_paraphrase": {
+    "a_then_b": [
+      "After a person has bent down and straightened up, they takes a few steps forward.",
+      [
+        "bend",
+        "walk_forward"
+      ]
+    ],
+    "b_then_a": [
+      "After a person has walked forward, they bends down briefly.",
+      [
+        "walk_forward",
+        "bend"
+      ]
+    ]
+  },
+  "locomotion": {
+    "forward": [
+      "A person walks forward.",
+      [
+        "walk_forward"
+      ]
+    ],
+    "backward": [
+      "A person walks backward.",
+      [
+        "walk_backward"
+      ]
+    ]
+  },
+  "gesture": {
+    "left": [
+      "A person raises their left hand above their head.",
+      [
+        "raise_left"
+      ]
+    ],
+    "right": [
+      "A person raises their right hand above their head.",
+      [
+        "raise_right"
+      ]
+    ]
+  },
+  "bend_control": {
+    "forward": [
+      "A person bends down and straightens up.",
+      [
+        "bend"
+      ]
+    ],
+    "alternate": [
+      "A person lowers their torso toward the floor and stands upright again.",
+      [
+        "bend"
+      ]
+    ]
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "batch_size": 32,
+  "max_seq_length": 256,
+  "eval_step": 5000,
+  "learning_rate": 2e-05,
+  "weight_decay": 0.0002,
+  "full_bench_eval_step": 20000,
+  "warmup_steps": 5000,
+  "warmup_start_factor": 0.1,
+  "min_lr_ratio": 0.15,
+  "lr_decay_steps": 120000,
+  "enable_early_stopping": false,
+  "early_stopping_patience_evals": 300,
+  "early_stopping_min_delta": 0.0005,
+  "train_steps": null
+}

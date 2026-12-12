@@ -1,0 +1,44 @@
+{
+  "turn_90": {
+    "left": [
+      "A person turns 90 degrees to the left.",
+      [
+        "turn_left"
+      ]
+    ],
+    "right": [
+      "A person turns 90 degrees to the right.",
+      [
+        "turn_right"
+      ]
+    ]
+  },
+  "turn_180": {
+    "left": [
+      "A person turns around 180 degrees to the left.",
+      [
+        "turn_left"
+      ]
+    ],
+    "right": [
+      "A person turns around 180 degrees to the right.",
+      [
+        "turn_right"
+      ]
+    ]
+  },
+  "locomotion": {
+    "forward": [
+      "A person walks forward.",
+      [
+        "walk_forward"
+      ]
+    ],
+    "backward": [
+      "A person walks backward.",
+      [
+        "walk_backward"
+      ]
+    ]
+  }
+}

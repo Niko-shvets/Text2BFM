@@ -1,0 +1,14 @@
+.venv/
+.env
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+assets/
+runs/
+*.hdf5
+*.h5
+*.pt
+*.safetensors

@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "Tex2BFM"
+version = "0.1.0"
+description = "Text-conditioned motion generation and MetaMotivo rollout evaluation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "einops>=0.8",
+  "h5py>=3.11",
+  "huggingface-hub>=0.35",
+  "humenv @ git+https://github.com/facebookresearch/humenv.git@0548761a19b783c6a3548a14a8c4ea1ca35e94af",
+  "mediapy>=1.2",
+  "mujoco>=3.2.3",
+  "numpy>=1.24",
+  "safetensors>=0.6",
+  "scipy>=1.11",
+  "torch>=2.4",
+  "tqdm>=4.67",
+]
+
+[project.optional-dependencies]
+text = ["accelerate>=1.1", "sentencepiece>=0.2", "transformers==5.1.0"]
+llm2vec = ["accelerate>=1.1", "peft>=0.18,<0.19", "transformers==5.1.0"]
+video = ["imageio[ffmpeg]>=2.37", "opencv-python>=4.10"]
+
+[project.scripts]
+tex2bfm-w05 = "tex2bfm.models.w05.train:main"
+tex2bfm-w05-online = "tex2bfm.models.w05.train_online:main"
+tex2bfm-vae = "tex2bfm.models.vae.train:main"
+tex2bfm-root-body = "tex2bfm.models.root_body.train:main"
+tex2bfm-rollout-surrogate = "tex2bfm.models.rollout_surrogate.train:main"
+tex2bfm-evaluate = "tex2bfm.evaluation.compare:main"
+tex2bfm-evaluate-root = "tex2bfm.models.root_body.evaluate:main"
+tex2bfm-check-cache = "tex2bfm.data.check_cache:main"
+
+[tool.setuptools.packages.find]
+include = ["tex2bfm*"]
+
+[tool.setuptools.package-data]
+tex2bfm = ["**/*.json", "_vendor/metamotivo/LICENSE", "_vendor/llm2vec/LICENSE", "_vendor/llm2vec/ATTRIBUTIONS.MD"]
