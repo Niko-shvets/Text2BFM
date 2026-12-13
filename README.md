@@ -7,6 +7,7 @@
 | W05, компактная и глубокая конфигурации | tex2bfm/models/w05 | tex2bfm-w05 |
 | W05 с Qwen или LLM2Vec на лету | tex2bfm/models/w05 | tex2bfm-w05-online |
 | Root/Body Flow | tex2bfm/models/root_body | tex2bfm-root-body |
+| Диффузия в m с планом таза | tex2bfm/models/latent_diffusion | tex2bfm-latent-diffusion |
 | Семантический VAE для FB-команд | tex2bfm/models/vae | tex2bfm-vae |
 | Суррогат исполнения z → R | tex2bfm/models/rollout_surrogate | tex2bfm-rollout-surrogate |
 
@@ -54,6 +55,25 @@ tex2bfm-evaluate --old-run-dir runs/w05 --generator-checkpoint best.pt \
 ~~~
 
 Для оценки на эталонах убери `--free-only --prompts ...` и укажи `--cache-manifest` с тем же манифестом и `--task` по одному разу на каждый фиксированный ID dev. Оценка сохраняет отдельно эталон через FB, реконструкцию через VAE и генерацию. Для роликов опусти `--no-free-video`.
+
+## Диффузия в m
+
+Один замороженный LLM2Vec, DDPM в латентах VAE и исполнение через FB. В варианте B денойзер на каждом шаге строит план таза и использует его для прогноза чистого латента. A обучается без головы корня, C учит голову без передачи плана второй стадии, D добавляет потери по декодированным командам и их разностям. Укажи один файл `--text-cache` во всех вариантах для повторного использования эмбеддингов. Для первой подготовки кеша установи пакет с дополнением `.[llm2vec]` и обеспечь доступ к базовой Llama и снимкам LLM2Vec.
+
+~~~bash
+tex2bfm-latent-diffusion --variant B \
+  --cache-manifest assets/bones/cache_manifest_w05_phases_official_v2.jsonl \
+  --fb-source assets/fb --vae-config assets/vae/vae_model_config.json \
+  --vae-checkpoint assets/vae/best.pt --text-cache runs/bones_llm2vec.safetensors \
+  --output-root runs/latent_b
+
+tex2bfm-sample-latent-diffusion --checkpoint runs/latent_b/best.pt \
+  --fb-source assets/fb --vae-config assets/vae/vae_model_config.json \
+  --vae-checkpoint assets/vae/best.pt --prompt "A person turns to the left." \
+  --output runs/latent_b/turn.npz
+~~~
+
+Для проверки на первом шарде используй `assets/bones/shard0_dev.jsonl` и отдельный кеш. Можно переопределить `--steps`, `--batch-size`, `--stats-clips` и `--val-clips`. Флаг `--config` принимает частичные разделы `model` и `training`, значения по умолчанию лежат в `tex2bfm/models/latent_diffusion/config.json`. `--text-device` задаёт устройство подготовки текста. Тренер сохраняет EMA-чекпоинты и выбирает `best.pt` по ошибке денойзинга на фиксированном шуме. Качество движения оценивай по исполнению. Семплер сохраняет `m`, команды `z`, план на узлах и фактическую траекторию HumEnv. `--disable-plan` отключает вход плана на тех же весах.
 
 ## Root/Body Flow
 

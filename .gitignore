@@ -12,3 +12,5 @@ runs/
 *.h5
 *.pt
 *.safetensors
+docs/
+README.md
