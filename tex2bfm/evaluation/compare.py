@@ -132,13 +132,13 @@ def select_clips(dataset, tasks, root_rotation, fps, args):
         return load_selected(handle, selected)
 
 
-def select_manifest_clips(manifest, tasks, root_rotation, fps, args, *, include_text_features=True):
+def select_manifest_clips(manifest, tasks, root_rotation, fps, args, *, include_text_features=True, split="val"):
     from tex2bfm.data.generator import GeneratorShardDataset
 
-    with closing(GeneratorShardDataset(manifest, "val", args.max_steps + 1,
+    with closing(GeneratorShardDataset(manifest, split, args.max_steps + 1,
                                        include_text_features=include_text_features)) as dataset:
         indices = {record.record_id: i for i, record in enumerate(dataset.records)}
-        if set(indices) != set(tasks):
+        if tasks is not None and set(indices) != set(tasks):
             raise ValueError("The manifest validation split differs from the saved training run")
         if invalid := set(args.task or ()).difference(indices):
             raise ValueError(f"Tasks outside the selected validation split: {sorted(invalid)}")

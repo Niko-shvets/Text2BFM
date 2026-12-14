@@ -65,6 +65,7 @@ KINEMATIC_METRICS = (
     "measured_actions_ok", "measured_order_ok", "paired_prompt_z_rmse",
     "planned_measured_actions_ok", "planned_measured_order_ok", "planned_path_m",
     "planned_heading_deg", "angle_error_deg", "planned_angle_error_deg", "false_turn",
+    "angle_sign_ok", "angle_hit_30", "plan_exec_heading_gap_deg",
 )
 REFERENCE_EVENTS = {
     "locomotion": ("walk_forward", "walk_backward"), "turn": ("turn_left", "turn_right"),
@@ -282,7 +283,7 @@ def reference_event_scores(reference, actual, completed):
 
 
 def evaluate_free_prompts(args, evaluator, extractor, builder, heading_fn, aggregate, clips, *,
-                          sample_plan=None, text_encoder=None):
+                          sample_plan=None, text_encoder=None, sample_contexts=None):
     """Run the same probes on latent generators or explicit pose planners."""
     import csv
     import json
@@ -293,6 +294,8 @@ def evaluate_free_prompts(args, evaluator, extractor, builder, heading_fn, aggre
     from tex2bfm.evaluation.text_conditioning import feature_comparison
     from tex2bfm.physics.controller import execute_contexts
     from tex2bfm.evaluation.render import render_comparison
+    if sample_contexts is not None and (sample_plan is not None or text_encoder is None):
+        raise ValueError("Sampling explicit contexts requires a text encoder and no pose planner")
     if text_encoder is None:
         from tex2bfm.text.cached_features import TextEmbeddingEncoder
 
@@ -349,7 +352,11 @@ def evaluate_free_prompts(args, evaluator, extractor, builder, heading_fn, aggre
                     for label, (prompt, required) in pair.items():
                         vtxt, ctxt, mask = encodings[label]
                         random = torch.Generator(device=device).manual_seed(seed)
-                        if sample_plan is None:
+                        if sample_contexts is not None:
+                            sample = sample_contexts(vtxt, args.prompt_steps, scale, seed)
+                            z = sample["z"]
+                            arrays.update({f"{label}_{key}": value for key, value in sample.items() if key != "z"})
+                        elif sample_plan is None:
                             latent = agent.sample_motion_latent(vtxt, ctxt, mask, args.prompt_steps,
                                                                 guidance_scale=scale, generator=random)
                             z = agent.decode_motion_contexts(latent, args.prompt_steps)[0].float().cpu().numpy()
@@ -371,12 +378,24 @@ def evaluate_free_prompts(args, evaluator, extractor, builder, heading_fn, aggre
                             scores["planned_path_m"] = planned_metrics["path_m"]
                             scores["planned_heading_deg"] = float(planned_heading[-round(0.5 * fps):].mean())
                         scores["heading_deg"] = float(heading[-round(0.5 * fps):].mean())
+                        if sample_contexts is not None and "root_frames" in sample:
+                            nodes = sample["root_xy_yaw"]
+                            plan_yaw = np.interp(np.arange(args.prompt_steps + 1), sample["root_frames"], nodes[:, 2])
+                            scores["planned_path_m"] = float(np.linalg.norm(np.diff(nodes[:, :2], axis=0), axis=1).sum())
+                            scores["planned_heading_deg"] = float(np.rad2deg(plan_yaw[-round(0.5 * fps):].mean()))
+                            if status["completed"]:
+                                scores["plan_exec_heading_gap_deg"] = abs(
+                                    scores["planned_heading_deg"] - scores["heading_deg"])
                         angle = re.search(r"(\d+(?:\.\d+)?)\s*(?:degrees?\b|°)", prompt, re.I)
                         turn = next((e for e in required if e in ("turn_left", "turn_right")), None)
                         if angle and turn:
                             expected = float(angle.group(1)) * (1 if turn == "turn_left" else -1)
-                            scores["angle_error_deg"] = abs(scores["heading_deg"] - expected)
-                            if sample_plan is not None:
+                            error = abs(scores["heading_deg"] - expected)
+                            if status["completed"] or sample_contexts is None:
+                                scores["angle_error_deg"] = error
+                            scores["angle_sign_ok"] = bool(status["completed"] and scores["heading_deg"] * expected > 0)
+                            scores["angle_hit_30"] = bool(status["completed"] and error <= 30)
+                            if "planned_heading_deg" in scores:
                                 scores["planned_angle_error_deg"] = abs(scores["planned_heading_deg"] - expected)
                         if len(required) == 1 and required[0] in ("walk_forward", "walk_backward"):
                             scores["false_turn"] = bool(abs(heading).max() >= 30)
@@ -440,6 +459,7 @@ def evaluate_free_prompts(args, evaluator, extractor, builder, heading_fn, aggre
             "categories": {category: report([row for row in rows if row["category"] == category])
                            for category in CATEGORIES},
             "probes": {probe: report([row for row in rows if row["probe"] == probe]) for probe in probes},
+            "turn_angles": report([row for row in rows if "angle_hit_30" in row["scores"]]),
             "order_pairs": report([row for row in rows if row["probe"] in order_pairs]),
             "caption_cache_parity": parity,
             "results": str(out.relative_to(args.output_root) / "results.jsonl"),
