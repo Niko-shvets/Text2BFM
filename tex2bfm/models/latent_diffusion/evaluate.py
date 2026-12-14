@@ -24,6 +24,7 @@ from tex2bfm.physics.reference import ReferenceMotionBuilder, ReferenceMotionBui
 from tex2bfm.physics.reference.contacts import ContactExtractor, humenv_contact_config
 from tex2bfm.physics.rollout import RolloutEvaluator
 from tex2bfm.text.online import OnlineTextEncoder
+from .adapter import load_adapter
 from .data import codec_hashes, humenv_schema, load_codec
 from .dataset_v2 import open_dataset_v2
 from .inference import generate, load_model
@@ -177,6 +178,8 @@ def run(args):
 
     device = torch.device(args.device)
     model, checkpoint = load_model(args.checkpoint, device)
+    adapter_path = getattr(args, "adapter_checkpoint", None)
+    adapter = load_adapter(adapter_path, args.checkpoint, model) if adapter_path else None
     if not 1 <= args.inference_steps <= model.config.diffusion_steps:
         raise ValueError("Invalid DDIM step count for this checkpoint")
     args.max_steps = model.config.max_steps
@@ -197,9 +200,13 @@ def run(args):
 
     def sample(embedding, horizon, cfg, seed):
         return generate(model, codec, embedding.to(torch.bfloat16), horizon, guidance=cfg, seed=seed,
-                        steps=args.inference_steps, disable_plan=args.disable_plan)
+                        steps=args.inference_steps, disable_plan=args.disable_plan, adapter=adapter)
 
     summary = {"checkpoint_step": checkpoint["step"], "cfg": args.cfg}
+    if adapter_path is not None:
+        summary["adapter_checkpoint"] = {
+            "path": str(adapter_path.resolve()), "sha256": file_sha256(adapter_path),
+        }
     with closing(HumEnv(state_init="Default", render_mode=None)) as env, torch.inference_mode():
         fps = model.config.fps
         schema = humenv_schema(env, fps)
@@ -225,6 +232,7 @@ def run(args):
             "reference_record_ids": [desc["task_name"] for desc, _ in clips], "sample_seeds": args.sample_seeds,
             "cfg": args.cfg, "inference_steps": args.inference_steps, "env_seed": args.env_seed,
             "prompt_steps": args.prompt_steps, "probes": args.probes, "disable_plan": args.disable_plan,
+            **({"adapter_checkpoint": summary["adapter_checkpoint"]} if adapter is not None else {}),
         })
         if clips:
             summary["references"] = evaluate_references(args, evaluator, extractor, builder, clips, codec, encoder, sample)
@@ -265,6 +273,7 @@ def main(argv=None):
     parser.add_argument("--llm2vec-base")
     parser.add_argument("--llm2vec-adapter")
     parser.add_argument("--disable-plan", action="store_true")
+    parser.add_argument("--adapter-checkpoint", type=Path, help="Apply an execution adapter after DDIM")
     parser.add_argument("--video", action="store_true")
     parser.add_argument("--render-limit", type=int, default=4, help="Reference videos in --video mode")
     args = parser.parse_args(argv)

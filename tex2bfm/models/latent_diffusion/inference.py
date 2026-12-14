@@ -10,6 +10,7 @@ import torch
 
 from tex2bfm.physics.controller import execute_contexts
 from tex2bfm.text.online import OnlineTextEncoder
+from .adapter import load_adapter
 from .data import codec_hashes, humenv_schema, load_codec
 from .model import CHECKPOINT_FORMAT, DenoiserConfig, LatentDiffusion, integrate_root, interval_frames
 
@@ -25,7 +26,7 @@ def load_model(checkpoint, device):
 
 
 @torch.inference_mode()
-def generate(model, codec, embedding, horizon, *, steps, guidance, seed, disable_plan=False):
+def generate(model, codec, embedding, horizon, *, steps, guidance, seed, disable_plan=False, adapter=None):
     """Sample latents and decode commands, using the same codec as training."""
     if codec.compression != model.compression or codec.vae.latent_dim != model.latent_dim:
         raise ValueError("VAE temporal compression or latent width differs from the diffusion checkpoint")
@@ -34,8 +35,13 @@ def generate(model, codec, embedding, horizon, *, steps, guidance, seed, disable
     random = torch.Generator(device=device).manual_seed(seed)
     sample = model.sample(embedding, lengths, steps=steps, guidance=guidance, generator=random,
                           disable_plan=disable_plan)
-    z = codec.decode(sample.latent, [horizon])[0].cpu().numpy()
-    arrays = {"m": sample.latent[0].cpu().numpy(), "z": z}
+    latent = sample.latent
+    if adapter is not None:
+        latent, _, _ = adapter(latent, sample.root, lengths, model)
+    z = codec.decode(latent, [horizon])[0].cpu().numpy()
+    arrays = {"m": latent[0].cpu().numpy(), "z": z}
+    if adapter is not None:
+        arrays["m_base"] = sample.latent[0].cpu().numpy()
     if sample.root is not None:
         frames = interval_frames(lengths, sample.latent.shape[1], model.compression)
         arrays["root_frames"] = np.r_[0, frames[0].cumsum(0).cpu().numpy()]
@@ -64,6 +70,7 @@ def main(argv=None):
     parser.add_argument("--llm2vec-base")
     parser.add_argument("--llm2vec-adapter")
     parser.add_argument("--disable-plan", action="store_true")
+    parser.add_argument("--adapter-checkpoint", type=Path, help="Apply an execution adapter after DDIM")
     args = parser.parse_args(argv)
     if args.output.exists() or args.output.suffix != ".npz":
         parser.error("--output must be a new .npz file")
@@ -73,6 +80,7 @@ def main(argv=None):
         parser.error("--prompt must be nonempty")
     device = torch.device(args.device)
     model, payload = load_model(args.checkpoint, device)
+    adapter = load_adapter(args.adapter_checkpoint, args.checkpoint, model) if args.adapter_checkpoint else None
     if codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config) != payload["codec_hashes"]:
         parser.error("FB/VAE weights and configs must match the diffusion checkpoint")
     codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device)
@@ -88,7 +96,7 @@ def main(argv=None):
     embedding = encoder([args.prompt])["vtxt"].to(torch.bfloat16)
     del encoder
     arrays = generate(model, codec, embedding, args.horizon, steps=args.inference_steps,
-                      guidance=args.cfg, seed=args.seed, disable_plan=args.disable_plan)
+                      guidance=args.cfg, seed=args.seed, disable_plan=args.disable_plan, adapter=adapter)
     from humenv import HumEnv
 
     with closing(HumEnv(state_init="Default", render_mode=None)) as env:
