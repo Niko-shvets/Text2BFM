@@ -64,14 +64,7 @@ def load_or_encode(path, captions, encoder, batch_size):
     }
     path = Path(path)
     if path.exists():
-        with safe_open(path, framework="pt", device="cpu") as source:
-            metadata = json.loads(source.metadata()["caption_vectors"])
-            if any(metadata.get(key) != value for key, value in identity.items()):
-                raise ValueError(f"{path} belongs to other captions or encoder sources")
-            vectors = source.get_tensor("embeddings")
-        if vectors.shape != (len(captions), encoder.global_dim) or not torch.isfinite(vectors).all():
-            raise ValueError(f"{path} contains invalid caption vectors")
-        return CaptionVectors(vectors, captions, metadata)
+        return read_cached_vectors(path, captions, fingerprint, identity, encoder.global_dim)
 
     metadata = {**identity, "encoder": encoder.metadata,
                 "encoder_dtype": str(encoder.dtype(encoder.llm2vec_device)), "cache_dtype": "bfloat16"}
@@ -89,4 +82,17 @@ def load_or_encode(path, captions, encoder, batch_size):
         temporary_path.replace(path)
     finally:
         temporary_path.unlink(missing_ok=True)
+    return CaptionVectors(vectors, captions, metadata)
+
+
+def read_cached_vectors(path, captions, fingerprint, expected_metadata, text_dim):
+    if fingerprint != expected_metadata["captions_sha256"]:
+        raise ValueError(f"{path} belongs to a different set of captions")
+    with safe_open(path, framework="pt", device="cpu") as source:
+        metadata = json.loads(source.metadata()["caption_vectors"])
+        if any(metadata.get(key) != value for key, value in expected_metadata.items()):
+            raise ValueError(f"{path} belongs to other captions or encoder sources")
+        vectors = source.get_tensor("embeddings")
+    if vectors.shape != (len(captions), text_dim) or not torch.isfinite(vectors).all():
+        raise ValueError(f"{path} contains invalid caption vectors")
     return CaptionVectors(vectors, captions, metadata)

@@ -13,10 +13,11 @@ import torch
 
 from tex2bfm.artifacts import file_sha256
 from tex2bfm.evaluation.compare import (
-    evaluate_controls, mean_metrics, score_rollout, select_manifest_clips, signed_heading, tail_heading, write_json,
+    describe_turn, evaluate_controls, mean_metrics, score_rollout, select_manifest_clips,
+    signed_heading, tail_heading, write_json,
 )
 from tex2bfm.evaluation.probes import (
-    REFERENCE_EVENTS, evaluate_free_prompts, load_probes, motion_metrics,
+    REFERENCE_EVENTS, choose_reference_cases, evaluate_free_prompts, load_probes, motion_metrics,
 )
 from tex2bfm.evaluation.render import render_comparison
 from tex2bfm.physics.reference import ReferenceMotionBuilder, ReferenceMotionBuilderConfig
@@ -24,6 +25,7 @@ from tex2bfm.physics.reference.contacts import ContactExtractor, humenv_contact_
 from tex2bfm.physics.rollout import RolloutEvaluator
 from tex2bfm.text.online import OnlineTextEncoder
 from .data import codec_hashes, humenv_schema, load_codec
+from .dataset_v2 import open_dataset_v2
 from .inference import generate, load_model
 
 
@@ -142,6 +144,31 @@ def print_summary(summary):
                 print(f"  Both action orders correct: {round(order['both_ok_rate'] * order['pairs'])}/{order['pairs']}")
 
 
+def select_v2_clips(args, evaluator, schema, checkpoint):
+    settings = checkpoint.get("dataset_v2", {})
+    ratio = args.v2_val_ratio if args.v2_val_ratio is not None else settings.get("val_ratio", .1)
+    seed = args.v2_split_seed if args.v2_split_seed is not None else settings.get("split_seed", 42)
+    _, val, skipped = open_dataset_v2(args.v2_dataset, args.max_steps, schema, val_ratio=ratio, split_seed=seed)
+    with closing(val):
+        indices = {record.record_id: i for i, record in enumerate(val.records)}
+        if missing := set(args.task or ()) - indices.keys():
+            raise ValueError(f"{min(missing)} is outside the DATASET_V2 validation split")
+
+        def candidates():
+            for name in args.task or indices:
+                record = val.records[indices[name]]
+                yield name, record.text, record.z_length, lambda name=name: val.group(name)["qpos"][:]
+
+        selected = choose_reference_cases(candidates(), args.cases_per_category, evaluator.root_rotation,
+                                          evaluator.fps, args.max_steps, describe_turn,
+                                          manual_count=len(args.task or ()))
+        if not selected:
+            raise ValueError("No compatible captioned reference clips in DATASET_V2 validation")
+        clips = [(case, val[indices[case["task_name"]]]) for case in selected]
+    return clips, {"path": str(args.v2_dataset.resolve()), "split": "v2_val",
+                   "split_seed": seed, "val_ratio": ratio, "skipped": skipped}
+
+
 def run(args):
     if args.video:
         os.environ.setdefault("MUJOCO_GL", "egl")
@@ -175,14 +202,17 @@ def run(args):
     summary = {"checkpoint_step": checkpoint["step"], "cfg": args.cfg}
     with closing(HumEnv(state_init="Default", render_mode=None)) as env, torch.inference_mode():
         fps = model.config.fps
-        if humenv_schema(env, fps).to_dict() != checkpoint["schema"]:
+        schema = humenv_schema(env, fps)
+        if schema.to_dict() != checkpoint["schema"]:
             raise ValueError("HumEnv schema differs from the diffusion checkpoint")
         evaluator = RolloutEvaluator(env, codec.fb, device, fps)
         extractor = ContactExtractor(evaluator.model, mujoco.MjData(evaluator.model), mujoco, humenv_contact_config())
         builder = ReferenceMotionBuilder(evaluator.model, config=ReferenceMotionBuilderConfig(mode="fast", fps=fps)) \
             if args.video else None
         clips, manifest_info = [], None
-        if not args.free_only:
+        if args.v2_dataset is not None:
+            clips, manifest_info = select_v2_clips(args, evaluator, schema, checkpoint)
+        elif not args.free_only:
             manifest = args.cache_manifest or Path(checkpoint["manifest"])
             clips = select_manifest_clips(manifest, None, evaluator.root_rotation, fps, args,
                                           include_text_features=False, split=args.split)
@@ -216,7 +246,11 @@ def main(argv=None):
     suites = parser.add_mutually_exclusive_group()
     suites.add_argument("--references-only", action="store_true")
     suites.add_argument("--free-only", action="store_true")
-    parser.add_argument("--cache-manifest", type=Path, help="Defaults to the checkpoint's training manifest")
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument("--cache-manifest", type=Path, help="Defaults to the checkpoint's training manifest")
+    sources.add_argument("--v2-dataset", type=Path, help="Evaluate references from DATASET_V2 validation")
+    parser.add_argument("--v2-val-ratio", type=float)
+    parser.add_argument("--v2-split-seed", type=int)
     parser.add_argument("--split", choices=("val", "test"), default="val")
     parser.add_argument("--task", action="append", help="Repeat to select fixed reference record IDs")
     parser.add_argument("--cases-per-category", type=int, default=8)
@@ -234,6 +268,12 @@ def main(argv=None):
     parser.add_argument("--video", action="store_true")
     parser.add_argument("--render-limit", type=int, default=4, help="Reference videos in --video mode")
     args = parser.parse_args(argv)
+    if args.v2_dataset is not None and (args.free_only or args.split == "test"):
+        parser.error("--v2-dataset selects its own validation split")
+    if args.v2_val_ratio is not None and not 0 < args.v2_val_ratio < 1:
+        parser.error("--v2-val-ratio must be between 0 and 1")
+    if args.v2_split_seed is not None and not 0 <= args.v2_split_seed < 2**32:
+        parser.error("--v2-split-seed must be in [0, 2**32)")
     if args.output_root.exists() and (not args.output_root.is_dir() or any(args.output_root.iterdir())):
         parser.error("Choose a new or empty output directory")
     if min(args.cases_per_category, args.inference_steps, args.prompt_steps) < 1 or args.render_limit < 0:
