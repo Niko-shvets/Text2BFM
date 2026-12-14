@@ -127,6 +127,13 @@ class RolloutEvaluator:
             raise ValueError("Expected one FB context per planned step")
         return self._execute_context_batch(contexts[None], reference, seed)[0]
 
+    def execute_context_batch(self, contexts, reference, seed):
+        contexts = np.asarray(contexts, dtype=np.float32)
+        if (contexts.ndim != 3 or contexts.shape[1:] != (reference[2], self.agent.cfg.archi.z_dim)
+                or not 1 <= len(contexts) <= len(self.envs)):
+            raise ValueError("Expected one context per step and one environment per rollout")
+        return self._execute_context_batch(contexts, reference, seed)
+
     def _execute_context_batch(self, contexts, reference, seed):
         initial_state, target, horizon = reference
         executions = execute_context_batch(
