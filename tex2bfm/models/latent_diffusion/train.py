@@ -290,7 +290,8 @@ def run(args, model_config, training):
             payload = dict(provenance, step=step, model_state=ema.module.state_dict(), val=metrics)
             if "v2" in by_source:
                 payload["val_by_source"] = by_source
-            save_checkpoint(output / f"ckpt_step_{step:09d}.pt", payload)
+            if not args.best_only:
+                save_checkpoint(output / f"ckpt_step_{step:09d}.pt", payload)
             tqdm.write(f"Validation {step}: " + ", ".join(f"{name} m={result['m']:.5f}" for name, result in by_source.items()))
             return metrics["m"], payload
 
@@ -338,6 +339,7 @@ def parse_args(argv=None):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--variant", choices=("A", "B", "C", "D"))
     parser.add_argument("--init-checkpoint", type=Path, help="Fine-tune a saved generator with a fresh optimizer")
+    parser.add_argument("--best-only", action="store_true", help="Save best.pt without numbered validation checkpoints")
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--v2-dataset", type=Path, help="Mix compatible clips from DATASET_V2.hdf5")
     parser.add_argument("--v2-text-cache", type=Path)
