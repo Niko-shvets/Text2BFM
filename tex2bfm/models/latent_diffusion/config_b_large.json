@@ -1,0 +1,10 @@
+{
+  "model": {
+    "variant": "B",
+    "width": 768,
+    "heads": 12,
+    "root_layers": 6,
+    "motion_layers": 12,
+    "ff_dim": 3072
+  }
+}
