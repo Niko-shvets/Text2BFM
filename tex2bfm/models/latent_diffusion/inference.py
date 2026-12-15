@@ -11,7 +11,6 @@ import torch
 from tex2bfm.physics.controller import execute_contexts
 from tex2bfm.text.online import OnlineTextEncoder
 from .adapter import load_adapter
-from .data import codec_hashes, humenv_schema, load_codec
 from .model import CHECKPOINT_FORMAT, DenoiserConfig, LatentDiffusion, integrate_root, interval_frames
 
 
@@ -26,7 +25,8 @@ def load_model(checkpoint, device):
 
 
 @torch.inference_mode()
-def generate(model, codec, embedding, horizon, *, steps, guidance, seed, disable_plan=False, adapter=None):
+def generate(model, codec, embedding, horizon, *, steps, guidance, seed, disable_plan=False, adapter=None,
+             phase_text=None):
     """Sample latents and decode commands, using the same codec as training."""
     if codec.compression != model.compression or codec.vae.latent_dim != model.latent_dim:
         raise ValueError("VAE temporal compression or latent width differs from the diffusion checkpoint")
@@ -34,7 +34,7 @@ def generate(model, codec, embedding, horizon, *, steps, guidance, seed, disable
     lengths = torch.tensor([horizon], device=device)
     random = torch.Generator(device=device).manual_seed(seed)
     sample = model.sample(embedding, lengths, steps=steps, guidance=guidance, generator=random,
-                          disable_plan=disable_plan)
+                          disable_plan=disable_plan, phase_text=phase_text)
     latent = sample.latent
     if adapter is not None:
         latent, _, _ = adapter(latent, sample.root, lengths, model)
@@ -72,6 +72,8 @@ def main(argv=None):
     parser.add_argument("--disable-plan", action="store_true")
     parser.add_argument("--adapter-checkpoint", type=Path, help="Apply an execution adapter after DDIM")
     args = parser.parse_args(argv)
+    from .data import codec_hashes, humenv_schema, load_codec
+
     if args.output.exists() or args.output.suffix != ".npz":
         parser.error("--output must be a new .npz file")
     if min(args.seed, args.env_seed) < 0 or max(args.seed, args.env_seed) >= 2**32:

@@ -197,7 +197,8 @@ class LatentDiffusion(nn.Module):
         return total, losses
 
     @torch.no_grad()
-    def sample(self, text, lengths, *, steps=50, guidance=1., generator=None, disable_plan=False):
+    def sample(self, text, lengths, *, steps=50, guidance=1., generator=None, disable_plan=False,
+               phase_text=None):
         """Deterministic DDIM after drawing the initial noise. All plans are in physical units."""
         if (lengths.ndim != 1 or len(lengths) != len(text) or not len(lengths)
                 or lengths.is_floating_point() or not ((lengths >= 1) & (lengths <= self.config.max_steps)).all()):
@@ -210,17 +211,34 @@ class LatentDiffusion(nn.Module):
         noisy = torch.randn((len(text), tokens, self.latent_dim), device=text.device, generator=generator)
         condition = self.text_projection(text)
         guided = guidance > 1
+        copies = 1
         if guided:
             condition = torch.cat((self.null_text.expand_as(condition), condition))
+            copies = 2
+        if phase_text is not None:
+            if guided or phase_text.shape != (len(text), 2, self.text_dim):
+                raise ValueError("Temporal DDIM requires CFG 1 and two phase vectors per caption")
+            first, second = phase_text.to(text).unbind(1)
+            condition = torch.cat((condition, self.text_projection(first), self.text_projection(second)))
+            copies = 3
+            # Crossfade over three token widths, centered at half the requested duration.
+            frames = interval_frames(lengths, tokens, self.compression)
+            middle = frames.cumsum(1) - frames / 2
+            weight = (.5 + (middle - lengths[:, None] / 2) / (3 * self.compression)).clamp(0, 1)
+        horizons = lengths.repeat(copies) if copies > 1 else lengths
         # Include the terminal step to alpha=1, including for a one-step sample.
         times = torch.linspace(len(self.alpha_bar) - 1, -1, steps + 1, dtype=torch.float64).round().long().tolist()
         root_cond = root_uncond = None
         for step, prev in zip(times, times[1:]):
-            inputs = torch.cat((noisy, noisy)) if guided else noisy
-            horizons = lengths.repeat(2) if guided else lengths
+            inputs = noisy.repeat(copies, 1, 1) if copies > 1 else noisy
             k = torch.full((len(inputs),), step, device=text.device, dtype=torch.long)
             clean, root = self(inputs, k, condition, horizons, disable_plan=disable_plan)
-            if guided:
+            if phase_text is not None:
+                full, first, second = clean.chunk(3)
+                clean = torch.lerp(full, torch.lerp(first, second, weight[..., None]), .75)
+                # Only the full-prompt head is logged. It does not predict execution of the mixture.
+                root = root_cond = root[:len(text)] if root is not None else None
+            elif guided:
                 uncond, cond = clean.chunk(2)
                 clean = uncond + guidance * (cond - uncond)
                 if root is not None:

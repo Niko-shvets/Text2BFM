@@ -25,9 +25,30 @@ from tex2bfm.physics.reference.contacts import ContactExtractor, humenv_contact_
 from tex2bfm.physics.rollout import RolloutEvaluator
 from tex2bfm.text.online import OnlineTextEncoder
 from .adapter import load_adapter
-from .data import codec_hashes, humenv_schema, load_codec
-from .dataset_v2 import open_dataset_v2
 from .inference import generate, load_model
+
+
+def temporal_suite(probes):
+    """Keep A/B and single-action controls. Repeat plain pairs with both mask orders."""
+    expanded = dict(probes)
+    phases = {}
+    for name, pair in probes.items():
+        if name.startswith("bones_") or "bones_" + name not in probes:
+            continue
+        for prefix in ("mix_", "reverse_"):
+            key = prefix + name
+            if key in expanded:
+                raise ValueError(f"Duplicate temporal probe {key}")
+            expanded[key] = pair
+            phases[key] = {}
+            for label, (prompt, _) in pair.items():
+                # Derive local instructions from the wording, never from scoring labels.
+                a, b = prompt.removesuffix(".").split(" and then ")
+                local = [a + ".", "A person " + b + "."]
+                phases[key][label] = local if prefix == "mix_" else local[::-1]
+    if not phases:
+        raise ValueError("--temporal-suite requires paired plain and bones_ prompts")
+    return expanded, phases
 
 
 def reference_summary(rows):
@@ -146,6 +167,8 @@ def print_summary(summary):
 
 
 def select_v2_clips(args, evaluator, schema, checkpoint):
+    from .dataset_v2 import open_dataset_v2
+
     settings = checkpoint.get("dataset_v2", {})
     ratio = args.v2_val_ratio if args.v2_val_ratio is not None else settings.get("val_ratio", .1)
     seed = args.v2_split_seed if args.v2_split_seed is not None else settings.get("split_seed", 42)
@@ -175,6 +198,7 @@ def run(args):
         os.environ.setdefault("MUJOCO_GL", "egl")
     import mujoco
     from humenv import HumEnv
+    from .data import codec_hashes, humenv_schema, load_codec
 
     device = torch.device(args.device)
     model, checkpoint = load_model(args.checkpoint, device)
@@ -198,9 +222,10 @@ def run(args):
             raise FileNotFoundError(f"Supply the same LLM2Vec snapshot via --{key.replace('_', '-')}")
     encoder = OnlineTextEncoder(**text_options)
 
-    def sample(embedding, horizon, cfg, seed):
+    def sample(embedding, horizon, cfg, seed, *, phase_text=None):
         return generate(model, codec, embedding.to(torch.bfloat16), horizon, guidance=cfg, seed=seed,
-                        steps=args.inference_steps, disable_plan=args.disable_plan, adapter=adapter)
+                        steps=args.inference_steps, disable_plan=args.disable_plan, adapter=adapter,
+                        phase_text=phase_text)
 
     summary = {"checkpoint_step": checkpoint["step"], "cfg": args.cfg}
     if adapter_path is not None:
@@ -232,15 +257,27 @@ def run(args):
             "reference_record_ids": [desc["task_name"] for desc, _ in clips], "sample_seeds": args.sample_seeds,
             "cfg": args.cfg, "inference_steps": args.inference_steps, "env_seed": args.env_seed,
             "prompt_steps": args.prompt_steps, "probes": args.probes, "disable_plan": args.disable_plan,
+            **({"temporal": {"local_prompts": args.phases, "local_weight": .75, "blend_tokens": 3,
+                             "logged_plan": "full_prompt_head"}} if args.phases else {}),
             **({"adapter_checkpoint": summary["adapter_checkpoint"]} if adapter is not None else {}),
         })
         if clips:
             summary["references"] = evaluate_references(args, evaluator, extractor, builder, clips, codec, encoder, sample)
             write_json(args.output_root / "summary.json", summary)
         if not args.references_only:
+            context_options = {}
+            local_vectors = {}
+            for name, pair in args.phases.items():
+                for label, texts in pair.items():
+                    for text in texts:
+                        if text not in local_vectors:
+                            local_vectors[text] = encoder([text])["vtxt"].to(device, dtype=torch.bfloat16)
+                    context_options[name, label] = {
+                        "phase_text": torch.stack([local_vectors[t] for t in texts], dim=1)
+                    }
             summary["free_prompts"] = evaluate_free_prompts(
                 args, evaluator, extractor, builder, signed_heading, mean_metrics, [],
-                text_encoder=encoder, sample_contexts=sample,
+                text_encoder=encoder, sample_contexts=sample, context_options=context_options,
             )
         write_json(args.output_root / "summary.json", summary)
     print_summary(summary)
@@ -263,6 +300,8 @@ def main(argv=None):
     parser.add_argument("--task", action="append", help="Repeat to select fixed reference record IDs")
     parser.add_argument("--cases-per-category", type=int, default=8)
     parser.add_argument("--prompts", type=Path, action="append", help="Repeat to merge files of paired prompts")
+    parser.add_argument("--temporal-suite", action="store_true",
+                        help="Add temporal and reversed masks for scripts/b_quality_probes.json")
     parser.add_argument("--prompt-steps", type=int, default=120)
     parser.add_argument("--inference-steps", type=int, default=50)
     parser.add_argument("--cfg", type=float, nargs="+", default=[1.])
@@ -299,6 +338,14 @@ def main(argv=None):
         defaults = [models.parent / "evaluation/composition_prompts.json", models / "root_body/turn_prompts.json"]
         for path in args.prompts or defaults:
             args.probes.update(load_probes(path))
+    args.phases = {}
+    if args.temporal_suite:
+        if not args.free_only or args.cfg != [1.] or args.adapter_checkpoint:
+            parser.error("--temporal-suite requires --free-only --cfg 1 without an adapter")
+        try:
+            args.probes, args.phases = temporal_suite(args.probes)
+        except ValueError as exc:
+            parser.error(str(exc))
     run(args)
 
 

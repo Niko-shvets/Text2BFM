@@ -283,7 +283,7 @@ def reference_event_scores(reference, actual, completed):
 
 
 def evaluate_free_prompts(args, evaluator, extractor, builder, heading_fn, aggregate, clips, *,
-                          sample_plan=None, text_encoder=None, sample_contexts=None):
+                          sample_plan=None, text_encoder=None, sample_contexts=None, context_options=None):
     """Run the same probes on latent generators or explicit pose planners."""
     import csv
     import json
@@ -353,7 +353,8 @@ def evaluate_free_prompts(args, evaluator, extractor, builder, heading_fn, aggre
                         vtxt, ctxt, mask = encodings[label]
                         random = torch.Generator(device=device).manual_seed(seed)
                         if sample_contexts is not None:
-                            sample = sample_contexts(vtxt, args.prompt_steps, scale, seed)
+                            options = (context_options or {}).get((category, label), {})
+                            sample = sample_contexts(vtxt, args.prompt_steps, scale, seed, **options)
                             z = sample["z"]
                             arrays.update({f"{label}_{key}": value for key, value in sample.items() if key != "z"})
                         elif sample_plan is None:

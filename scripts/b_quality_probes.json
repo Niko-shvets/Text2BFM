@@ -1,0 +1,50 @@
+{
+  "raise_right_walk_forward": {
+    "a_then_b": ["A person raises their right hand above their head and then walks forward.", ["raise_right", "walk_forward"]],
+    "b_then_a": ["A person walks forward and then raises their right hand above their head.", ["walk_forward", "raise_right"]]
+  },
+  "bones_raise_right_walk_forward": {
+    "a_then_b": ["A person raises their right hand above their head and then A person walks forward.", ["raise_right", "walk_forward"]],
+    "b_then_a": ["A person walks forward and then A person raises their right hand above their head.", ["walk_forward", "raise_right"]]
+  },
+  "raise_left_walk_forward": {
+    "a_then_b": ["A person raises their left hand above their head and then walks forward.", ["raise_left", "walk_forward"]],
+    "b_then_a": ["A person walks forward and then raises their left hand above their head.", ["walk_forward", "raise_left"]]
+  },
+  "bones_raise_left_walk_forward": {
+    "a_then_b": ["A person raises their left hand above their head and then A person walks forward.", ["raise_left", "walk_forward"]],
+    "b_then_a": ["A person walks forward and then A person raises their left hand above their head.", ["walk_forward", "raise_left"]]
+  },
+  "raise_right_walk_backward": {
+    "a_then_b": ["A person raises their right hand above their head and then walks backward.", ["raise_right", "walk_backward"]],
+    "b_then_a": ["A person walks backward and then raises their right hand above their head.", ["walk_backward", "raise_right"]]
+  },
+  "bones_raise_right_walk_backward": {
+    "a_then_b": ["A person raises their right hand above their head and then A person walks backward.", ["raise_right", "walk_backward"]],
+    "b_then_a": ["A person walks backward and then A person raises their right hand above their head.", ["walk_backward", "raise_right"]]
+  },
+  "raise_left_walk_backward": {
+    "a_then_b": ["A person raises their left hand above their head and then walks backward.", ["raise_left", "walk_backward"]],
+    "b_then_a": ["A person walks backward and then raises their left hand above their head.", ["walk_backward", "raise_left"]]
+  },
+  "bones_raise_left_walk_backward": {
+    "a_then_b": ["A person raises their left hand above their head and then A person walks backward.", ["raise_left", "walk_backward"]],
+    "b_then_a": ["A person walks backward and then A person raises their left hand above their head.", ["walk_backward", "raise_left"]]
+  },
+  "gesture": {
+    "left": ["A person raises their left hand above their head.", ["raise_left"]],
+    "right": ["A person raises their right hand above their head.", ["raise_right"]]
+  },
+  "locomotion": {
+    "forward": ["A person walks forward.", ["walk_forward"]],
+    "backward": ["A person walks backward.", ["walk_backward"]]
+  },
+  "turn_90": {
+    "left": ["A person turns 90 degrees to the left.", ["turn_left"]],
+    "right": ["A person turns 90 degrees to the right.", ["turn_right"]]
+  },
+  "turn_180_plain": {
+    "left": ["A person turns 180 degrees to the left.", ["turn_left"]],
+    "right": ["A person turns 180 degrees to the right.", ["turn_right"]]
+  }
+}
