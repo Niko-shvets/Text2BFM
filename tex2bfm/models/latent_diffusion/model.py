@@ -22,6 +22,7 @@ class DenoiserConfig:
     max_steps: int = 256
     fps: float = 30.
     variant: str = "B"
+    phase_conditioning: bool = False
 
     def __post_init__(self):
         if self.variant not in ("A", "B", "C", "D"):
@@ -115,6 +116,11 @@ class LatentDiffusion(nn.Module):
             nn.LayerNorm(width), nn.Linear(width, 4)
         )
         self.plan_projection = nn.Linear(4, width, bias=False) if config.variant in ("B", "D") else None
+        if config.phase_conditioning:
+            self.phase_root = nn.Linear(width + 1, width, bias=False)
+            self.phase_motion = nn.Linear(width + 1, width, bias=False)
+            nn.init.zeros_(self.phase_root.weight)
+            nn.init.zeros_(self.phase_motion.weight)
         for name, size in (("latent", latent_dim), ("root", 4), ("local", 4)):
             self.register_buffer(f"{name}_mean", torch.zeros(size))
             self.register_buffer(f"{name}_std", torch.ones(size))
@@ -129,7 +135,20 @@ class LatentDiffusion(nn.Module):
             -math.log(10000) * torch.arange(width // 2, dtype=torch.float32) / (width // 2)
         ), persistent=False)
 
-    def forward(self, noisy, step, condition, lengths, *, disable_plan=False):
+    def phase_features(self, vectors, spans, tokens):
+        """Average local conditions and phase progress over each token's frame interval."""
+        starts = torch.arange(tokens, device=spans.device)[None, :, None] * self.compression
+        begin, end = spans[:, None].unbind(-1)
+        left = torch.maximum(starts, begin)
+        right = torch.minimum(starts + self.compression, end)
+        overlap = (right - left).clamp_min(0)
+        weights = overlap / overlap.sum(dim=-1, keepdim=True).clamp_min(1)
+        progress = ((left + right) * .5 - begin) / (end - begin).clamp_min(1)
+        progress = (weights * progress).sum(dim=-1, keepdim=True)
+        text = self.text_projection(vectors)
+        return torch.cat((weights.to(text.dtype) @ text, progress.to(text.dtype)), dim=-1)
+
+    def forward(self, noisy, step, condition, lengths, *, disable_plan=False, local_condition=None):
         frames = interval_frames(lengths, noisy.shape[1], self.compression)
         mask = frames > 0
         starts = torch.arange(noisy.shape[1], device=noisy.device) * self.compression
@@ -141,6 +160,8 @@ class LatentDiffusion(nn.Module):
         time = F.pad(torch.cat((angle.cos(), angle.sin()), dim=-1), (0, self.config.width % 2))
         condition = condition + self.time_projection(time)
         h = self.input(noisy.masked_fill(~mask[..., None], 0)) + self.position(position)
+        if local_condition is not None:
+            h = h + self.phase_root(local_condition)
         for block in self.root_blocks:
             h = block(h, condition, mask)
         root = None
@@ -150,6 +171,8 @@ class LatentDiffusion(nn.Module):
                 plan = local_root(root.detach(), frames / self.config.fps)
                 plan = ((plan - self.local_mean) / self.local_std).masked_fill(~mask[..., None], 0)
                 h = h + self.plan_projection(plan)
+        if local_condition is not None:
+            h = h + self.phase_motion(local_condition)
         for block in self.motion_blocks:
             h = block(h, condition, mask)
         return self.output(h).float().masked_fill(~mask[..., None], 0), root
@@ -166,7 +189,11 @@ class LatentDiffusion(nn.Module):
         condition = torch.where(dropped[:, None], self.null_text.to(condition.dtype), condition)
         alpha = self.alpha_bar[step]
         noisy = alpha.sqrt()[:, None, None] * clean + (1 - alpha).sqrt()[:, None, None] * noise
-        prediction, root = self(noisy, step, condition, lengths)
+        local_condition = None
+        if self.config.phase_conditioning and "phase_spans" in batch:
+            local_condition = self.phase_features(batch["phase_vectors"], batch["phase_spans"], latent.shape[1])
+            local_condition = local_condition.masked_fill(dropped[:, None, None], 0)
+        prediction, root = self(noisy, step, condition, lengths, local_condition=local_condition)
         losses = {"m": clip_mean((prediction - clean).square(), mask).mean()}
         total = losses["m"]
         if root is not None:
@@ -198,7 +225,7 @@ class LatentDiffusion(nn.Module):
 
     @torch.no_grad()
     def sample(self, text, lengths, *, steps=50, guidance=1., generator=None, disable_plan=False,
-               phase_text=None):
+               phase_text=None, phase_vectors=None):
         """Deterministic DDIM after drawing the initial noise. All plans are in physical units."""
         if (lengths.ndim != 1 or len(lengths) != len(text) or not len(lengths)
                 or lengths.is_floating_point() or not ((lengths >= 1) & (lengths <= self.config.max_steps)).all()):
@@ -211,6 +238,16 @@ class LatentDiffusion(nn.Module):
         noisy = torch.randn((len(text), tokens, self.latent_dim), device=text.device, generator=generator)
         condition = self.text_projection(text)
         guided = guidance > 1
+        local_condition = None
+        if phase_vectors is not None:
+            if (not self.config.phase_conditioning or phase_text is not None
+                    or phase_vectors.shape != (len(text), 2, self.text_dim)):
+                raise ValueError("Learned phases require a phase-conditioned model and two local vectors per caption")
+            middle = lengths.float() / 2
+            spans = torch.stack((torch.zeros_like(middle), middle, middle, lengths), dim=-1).reshape(-1, 2, 2)
+            local_condition = self.phase_features(phase_vectors.to(text), spans, tokens)
+            if guided:
+                local_condition = torch.cat((torch.zeros_like(local_condition), local_condition))
         copies = 1
         if guided:
             condition = torch.cat((self.null_text.expand_as(condition), condition))
@@ -232,7 +269,8 @@ class LatentDiffusion(nn.Module):
         for step, prev in zip(times, times[1:]):
             inputs = noisy.repeat(copies, 1, 1) if copies > 1 else noisy
             k = torch.full((len(inputs),), step, device=text.device, dtype=torch.long)
-            clean, root = self(inputs, k, condition, horizons, disable_plan=disable_plan)
+            clean, root = self(inputs, k, condition, horizons, disable_plan=disable_plan,
+                               local_condition=local_condition)
             if phase_text is not None:
                 full, first, second = clean.chunk(3)
                 clean = torch.lerp(full, torch.lerp(first, second, weight[..., None]), .75)

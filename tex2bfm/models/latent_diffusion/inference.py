@@ -26,7 +26,7 @@ def load_model(checkpoint, device):
 
 @torch.inference_mode()
 def generate(model, codec, embedding, horizon, *, steps, guidance, seed, disable_plan=False, adapter=None,
-             phase_text=None):
+             phase_text=None, phase_vectors=None):
     """Sample latents and decode commands, using the same codec as training."""
     if codec.compression != model.compression or codec.vae.latent_dim != model.latent_dim:
         raise ValueError("VAE temporal compression or latent width differs from the diffusion checkpoint")
@@ -34,7 +34,7 @@ def generate(model, codec, embedding, horizon, *, steps, guidance, seed, disable
     lengths = torch.tensor([horizon], device=device)
     random = torch.Generator(device=device).manual_seed(seed)
     sample = model.sample(embedding, lengths, steps=steps, guidance=guidance, generator=random,
-                          disable_plan=disable_plan, phase_text=phase_text)
+                          disable_plan=disable_plan, phase_text=phase_text, phase_vectors=phase_vectors)
     latent = sample.latent
     if adapter is not None:
         latent, _, _ = adapter(latent, sample.root, lengths, model)
@@ -60,6 +60,8 @@ def main(argv=None):
     for name in ("checkpoint", "fb-source", "vae-checkpoint", "vae-config", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--prompt", required=True)
+    parser.add_argument("--phase-prompts", nargs=2, metavar=("FIRST", "SECOND"),
+                        help="Ordered local prompts for a learned phase checkpoint")
     parser.add_argument("--horizon", type=int, default=120)
     parser.add_argument("--inference-steps", type=int, default=50)
     parser.add_argument("--cfg", type=float, default=1.)
@@ -82,6 +84,8 @@ def main(argv=None):
         parser.error("--prompt must be nonempty")
     device = torch.device(args.device)
     model, payload = load_model(args.checkpoint, device)
+    if args.phase_prompts and (not model.config.phase_conditioning or not all(t.strip() for t in args.phase_prompts)):
+        parser.error("--phase-prompts needs a phase-conditioned checkpoint and two nonempty sentences")
     adapter = load_adapter(args.adapter_checkpoint, args.checkpoint, model) if args.adapter_checkpoint else None
     if codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config) != payload["codec_hashes"]:
         parser.error("FB/VAE weights and configs must match the diffusion checkpoint")
@@ -96,9 +100,16 @@ def main(argv=None):
         options["llm2vec_device"] = args.text_device
     encoder = OnlineTextEncoder(**options)
     embedding = encoder([args.prompt])["vtxt"].to(torch.bfloat16)
+    phase_vectors = None
+    if args.phase_prompts:
+        if payload["phase_mode"] == "global":
+            phase_vectors = embedding[:, None].expand(-1, 2, -1)
+        else:
+            phase_vectors = encoder(args.phase_prompts)["vtxt"].to(torch.bfloat16)[None]
     del encoder
     arrays = generate(model, codec, embedding, args.horizon, steps=args.inference_steps,
-                      guidance=args.cfg, seed=args.seed, disable_plan=args.disable_plan, adapter=adapter)
+                      guidance=args.cfg, seed=args.seed, disable_plan=args.disable_plan, adapter=adapter,
+                      phase_vectors=phase_vectors)
     from humenv import HumEnv
 
     with closing(HumEnv(state_init="Default", render_mode=None)) as env:

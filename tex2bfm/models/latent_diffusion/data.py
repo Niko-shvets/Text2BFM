@@ -51,6 +51,7 @@ def collate_clips(samples, *, max_steps, compression, fps, root_start, nq, refer
                 or not np.isfinite(qpos).all()):
             raise ValueError(f"{sample['record_id']}: expected {length} aligned finite HumEnv states")
     batch = collate_online(samples, max_steps, compression, include_text_features=False)
+    batch["record_ids"] = [sample["record_id"] for sample in samples]
     batch["dataset_v2"] = [sample.get("dataset_v2", False) for sample in samples]
     batch["lengths"] = batch["mask"].sum(dim=1)
     batch["root"] = pad_sequence([

@@ -51,8 +51,8 @@ def temporal_suite(probes):
     return expanded, phases
 
 
-def explicit_temporal_pairs(probes, path):
-    """Keep the A prompts and add C using the supplied ordered local sentences."""
+def explicit_temporal_pairs(probes, path, *, expand=True):
+    """Attach ordered local sentences, optionally as separate mixed-DDIM probes."""
     local_prompts = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(local_prompts, dict) or not local_prompts:
         raise ValueError("--temporal-phases needs a nonempty object of named pairs")
@@ -71,10 +71,12 @@ def explicit_temporal_pairs(probes, path):
         a, b = (local[label] for label in probes[name])
         if a == b or a != b[::-1]:
             raise ValueError(f"Local sentences must reverse with the event order for {name}")
-        key = "mix_" + name
-        if key in expanded:
-            raise ValueError(f"Duplicate temporal probe {key}")
-        expanded[key] = probes[name]
+        key = name
+        if expand:
+            key = "mix_" + name
+            if key in expanded:
+                raise ValueError(f"Duplicate temporal probe {key}")
+            expanded[key] = probes[name]
         phases[key] = local
     return expanded, phases
 
@@ -230,6 +232,8 @@ def run(args):
 
     device = torch.device(args.device)
     model, checkpoint = load_model(args.checkpoint, device)
+    if args.learned_phases and not model.config.phase_conditioning:
+        raise ValueError("--learned-phases requires a phase-conditioned generator")
     adapter_path = getattr(args, "adapter_checkpoint", None)
     adapter = load_adapter(adapter_path, args.checkpoint, model) if adapter_path else None
     if not 1 <= args.inference_steps <= model.config.diffusion_steps:
@@ -250,10 +254,12 @@ def run(args):
             raise FileNotFoundError(f"Supply the same LLM2Vec snapshot via --{key.replace('_', '-')}")
     encoder = OnlineTextEncoder(**text_options)
 
-    def sample(embedding, horizon, cfg, seed, *, phase_text=None):
+    def sample(embedding, horizon, cfg, seed, *, phase_text=None, phase_vectors=None):
+        if phase_vectors is not None and checkpoint["phase_mode"] == "global":
+            phase_vectors = embedding[:, None].expand(-1, 2, -1)
         return generate(model, codec, embedding.to(torch.bfloat16), horizon, guidance=cfg, seed=seed,
                         steps=args.inference_steps, disable_plan=args.disable_plan, adapter=adapter,
-                        phase_text=phase_text)
+                        phase_text=phase_text, phase_vectors=phase_vectors)
 
     summary = {"checkpoint_step": checkpoint["step"], "cfg": args.cfg}
     if adapter_path is not None:
@@ -287,7 +293,10 @@ def run(args):
             "prompt_steps": args.prompt_steps, "probes": args.probes, "disable_plan": args.disable_plan,
             **({"temporal": {"local_prompts": args.phases, "local_weight": .75, "blend_tokens": 3,
                              "logged_plan": "full_prompt_head",
-                             **({"explicit_phases": True} if args.temporal_phases else {})}} if args.phases else {}),
+                             **({"explicit_phases": True} if args.temporal_phases else {})}}
+               if args.phases and not args.learned_phases else {}),
+            **({"learned_phases": {"mode": checkpoint["phase_mode"], "local_prompts": args.phases,
+                                   "boundary_fraction": .5}} if args.learned_phases else {}),
             **({"adapter_checkpoint": summary["adapter_checkpoint"]} if adapter is not None else {}),
         })
         if clips:
@@ -296,13 +305,14 @@ def run(args):
         if not args.references_only:
             context_options = {}
             local_vectors = {}
+            phase_keyword = "phase_vectors" if args.learned_phases else "phase_text"
             for name, pair in args.phases.items():
                 for label, texts in pair.items():
                     for text in texts:
                         if text not in local_vectors:
                             local_vectors[text] = encoder([text])["vtxt"].to(device, dtype=torch.bfloat16)
                     context_options[name, label] = {
-                        "phase_text": torch.stack([local_vectors[t] for t in texts], dim=1)
+                        phase_keyword: torch.stack([local_vectors[t] for t in texts], dim=1)
                     }
             summary["free_prompts"] = evaluate_free_prompts(
                 args, evaluator, extractor, builder, signed_heading, mean_metrics, [],
@@ -334,6 +344,8 @@ def main(argv=None):
                           help="Add temporal and reversed masks for scripts/b_quality_probes.json")
     temporal.add_argument("--temporal-phases", type=Path,
                           help="Add masked versions of selected --prompts pairs using explicit local sentences in JSON")
+    temporal.add_argument("--learned-phases", type=Path,
+                          help="Use explicit local sentences from JSON with a learned phase checkpoint")
     parser.add_argument("--prompt-steps", type=int, default=120)
     parser.add_argument("--inference-steps", type=int, default=50)
     parser.add_argument("--cfg", type=float, nargs="+", default=[1.])
@@ -379,6 +391,13 @@ def main(argv=None):
                 args.probes, args.phases = explicit_temporal_pairs(args.probes, args.temporal_phases)
             else:
                 args.probes, args.phases = temporal_suite(args.probes)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+    if args.learned_phases:
+        if not args.free_only:
+            parser.error("--learned-phases requires --free-only")
+        try:
+            args.probes, args.phases = explicit_temporal_pairs(args.probes, args.learned_phases, expand=False)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
     run(args)

@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 import json
 import math
@@ -25,6 +25,7 @@ from .model import (
     CHECKPOINT_FORMAT, DenoiserConfig, LatentDiffusion, integrate_root,
     interval_frames, local_root, window_displacements,
 )
+from .phases import phase_batch, phase_captions
 from .text import caption_index, load_or_encode, read_cached_vectors
 
 
@@ -141,6 +142,7 @@ def run(args, model_config, training):
     device = torch.device(args.device)
     rng = np.random.default_rng(args.seed)
     parent = None
+    phase_mode = args.phase_mode
     hashes = codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config)
     if args.init_checkpoint:
         parent = torch.load(args.init_checkpoint, map_location="cpu", weights_only=True)
@@ -152,11 +154,19 @@ def run(args, model_config, training):
         if any(parent["model_config"].get(key) != value for key, value in requested.items()):
             raise ValueError("Warm-start model configuration must match the checkpoint")
         model_config = DenoiserConfig(**parent["model_config"])
+        phase_mode = phase_mode or parent.get("phase_mode")
+    if phase_mode:
+        model_config = replace(model_config, phase_conditioning=True)
+    if model_config.phase_conditioning and not phase_mode:
+        raise ValueError("Set --phase-mode for a phase-conditioned generator")
     with closing(HumEnv(state_init="Default", render_mode=None)) as env:
         schema = humenv_schema(env, model_config.fps)
     if parent and parent["schema"] != schema.to_dict():
         raise ValueError("Warm-start HumEnv schema differs from the checkpoint")
     train, val = open_datasets(args.cache_manifest, model_config.max_steps)
+    phases = phase_captions(args.cache_manifest, train, val) if phase_mode else {}
+    if phase_mode and not any(record.phases for record in train.records):
+        raise ValueError("Phase training needs annotated training clips in the Bones manifest")
     output = args.output_root
     text_sources = parent["text"]["encoder"] if parent else {}
     encoder = OnlineTextEncoder(
@@ -166,6 +176,8 @@ def run(args, model_config, training):
         local_files_only=args.local_files_only or parent is not None,
     )
     captions = [record.text for dataset in (train, val) for record in dataset.records]
+    if phase_mode:
+        captions.extend(text for sequence in phases.values() for _, _, text in sequence)
     previous_cache = Path(parent["text_cache"]) if parent else None
     text_cache = args.text_cache or (previous_cache if previous_cache and previous_cache.is_file()
                                     else output / "llm2vec.safetensors")
@@ -212,7 +224,12 @@ def run(args, model_config, training):
     model = LatentDiffusion(model_config, codec.vae.latent_dim, OnlineTextEncoder.global_dim, codec.compression).to(device)
     use_commands = model_config.variant == "D" or reference_model is not None
     if parent:
-        model.load_state_dict(parent["model_state"], strict=True)
+        if model_config.phase_conditioning and not parent["model_config"].get("phase_conditioning"):
+            missing, unexpected = model.load_state_dict(parent["model_state"], strict=False)
+            if set(missing) != {"phase_root.weight", "phase_motion.weight"} or unexpected:
+                raise ValueError(f"Incompatible base generator. Missing {missing}, unexpected {unexpected}")
+        else:
+            model.load_state_dict(parent["model_state"], strict=True)
         stats_records = parent["stats_record_ids"]
     scales = parent.get("command_scales") if parent and use_commands else None
     if scales is not None:
@@ -277,6 +294,8 @@ def run(args, model_config, training):
     }
     if use_commands:
         provenance["command_scales"] = {"z": codec.z_std.tolist(), "delta_z": codec.delta_std.tolist()}
+    if phase_mode:
+        provenance["phase_mode"] = phase_mode
     if reference_metadata is not None:
         provenance["reference_loss"] = reference_metadata
         provenance["best_metric"] = "loss"
@@ -308,6 +327,8 @@ def run(args, model_config, training):
             caption_sources[is_v2].vectors[caption_sources[is_v2].indices[text]]
             for text, is_v2 in zip(raw["text"], raw["dataset_v2"], strict=True)
         ]).to(device, dtype=torch.float32)
+        if phase_mode:
+            batch.update(phase_batch(raw, phases, vectors, phase_mode, device))
         decoded = partial(decoded_loss, reference_weight=reference_weight) if decoded_loss is not None else None
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
             return active_model.loss(batch, cfg_dropout=cfg_dropout, generator=random, command_loss=command_loss,
@@ -402,6 +423,8 @@ def parse_args(argv=None):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--variant", choices=("A", "B", "C", "D"))
     parser.add_argument("--init-checkpoint", type=Path, help="Fine-tune a saved generator with a fresh optimizer")
+    parser.add_argument("--phase-mode", choices=("local", "global"),
+                        help="Condition each annotated interval on its own text or the full caption as a control")
     parser.add_argument("--best-only", action="store_true", help="Save best.pt without numbered validation checkpoints")
     parser.add_argument("--reference-model", type=Path, help="Train with command and execution losses through a frozen z-to-R model")
     parser.add_argument("--reference-loss-weight", type=float, default=.1)

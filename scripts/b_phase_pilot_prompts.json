@@ -1,0 +1,26 @@
+{
+  "rephrase_raise_right_walk_forward": {
+    "a_then_b": ["The person brings their right hand up above their head, followed by a walk straight ahead.", ["raise_right", "walk_forward"]],
+    "b_then_a": ["The person walks straight ahead before bringing their right hand up above their head.", ["walk_forward", "raise_right"]]
+  },
+  "rephrase_raise_left_walk_forward": {
+    "a_then_b": ["The person starts walking forward after they reach overhead with their left hand.", ["raise_left", "walk_forward"]],
+    "b_then_a": ["The person reaches overhead with their left hand after they walk forward.", ["walk_forward", "raise_left"]]
+  },
+  "rephrase_raise_right_walk_backward": {
+    "a_then_b": ["A person raises their right hand overhead. They follow that with a backward walk.", ["raise_right", "walk_backward"]],
+    "b_then_a": ["A person walks backward. They follow that by raising their right hand overhead.", ["walk_backward", "raise_right"]]
+  },
+  "rephrase_raise_left_walk_backward": {
+    "a_then_b": ["The person walks backward once they have lifted their left hand above their head.", ["raise_left", "walk_backward"]],
+    "b_then_a": ["The person lifts their left hand above their head once they have walked backward.", ["walk_backward", "raise_left"]]
+  },
+  "gesture": {
+    "left": ["A person raises their left hand above their head.", ["raise_left"]],
+    "right": ["A person raises their right hand above their head.", ["raise_right"]]
+  },
+  "locomotion": {
+    "forward": ["A person walks forward.", ["walk_forward"]],
+    "backward": ["A person walks backward.", ["walk_backward"]]
+  }
+}
