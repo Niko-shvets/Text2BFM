@@ -15,7 +15,7 @@ from torch.utils.data import ConcatDataset, DataLoader, Subset
 from tqdm.auto import tqdm
 
 from tex2bfm.artifacts import file_sha256
-from tex2bfm.data.shards import GroupLengthBatchSampler
+from tex2bfm.data.shards import GroupLengthBatchSampler, MixedBatchSampler
 from tex2bfm.physics.reference.normalization import RunningReferenceStats
 from tex2bfm.text.online import LLM2VEC_ADAPTER, LLM2VEC_BASE, OnlineTextEncoder
 from .data import codec_hashes, humenv_schema, load_codec, make_collator, open_datasets
@@ -90,18 +90,6 @@ def save_checkpoint(path, payload):
     temporary = path.with_suffix(".tmp")
     torch.save(payload, temporary)
     temporary.replace(path)
-
-
-class MixedBatchSampler:
-    def __init__(self, bones, v2, bones_count):
-        self.bones, self.v2, self.bones_count = bones, v2, bones_count
-
-    def __iter__(self):
-        for left, right in zip(self.bones, self.v2, strict=True):
-            yield left + [self.bones_count + index for index in right]
-
-    def __len__(self):
-        return len(self.bones)
 
 
 def run(args, model_config, training):

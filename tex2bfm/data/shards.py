@@ -340,3 +340,17 @@ class GroupLengthBatchSampler(BatchSampler):
                 p=self.bin_item_probabilities[bin_index],
             )
             yield sampled.astype(np.int64).tolist()
+
+
+class MixedBatchSampler:
+    """Join two batches of local indices for a ConcatDataset."""
+
+    def __init__(self, first, second, first_size):
+        self.first, self.second, self.first_size = first, second, first_size
+
+    def __iter__(self):
+        for left, right in zip(self.first, self.second, strict=True):
+            yield left + [self.first_size + index for index in right]
+
+    def __len__(self):
+        return len(self.first)

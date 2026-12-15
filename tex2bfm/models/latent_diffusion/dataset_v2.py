@@ -2,13 +2,10 @@
 
 from collections import Counter
 from dataclasses import dataclass
-from pathlib import Path
 
 import h5py
-import numpy as np
-from torch.utils.data import Dataset
 
-from tex2bfm.data.hdf5 import safe_decode_h5
+from tex2bfm.data.hdf5 import TaskH5Dataset, safe_decode_h5, split_motion_sources
 
 
 @dataclass(frozen=True)
@@ -50,15 +47,7 @@ def index_dataset(path, max_steps, schema):
     return records, dict(skipped)
 
 
-class V2MotionDataset(Dataset):
-    def __init__(self, path, records):
-        self.path = Path(path)
-        self.records = records
-        self._file = None
-
-    def __len__(self):
-        return len(self.records)
-
+class V2MotionDataset(TaskH5Dataset):
     def __getitem__(self, index):
         record = self.records[index]
         group = self.group(record.record_id)
@@ -73,27 +62,8 @@ class V2MotionDataset(Dataset):
             "dataset_v2": True,
         }
 
-    def group(self, record_id):
-        if self._file is None:
-            self._file = h5py.File(self.path, "r")
-        return self._file[record_id]
-
-    def close(self):
-        if self._file is not None:
-            self._file.close()
-            self._file = None
-
-    def __getstate__(self):
-        return {**self.__dict__, "_file": None}
-
 
 def open_dataset_v2(path, max_steps, schema, *, val_ratio, split_seed):
     records, skipped = index_dataset(path, max_steps, schema)
-    sources = sorted({record.source for record in records})
-    if len(sources) < 2:
-        raise ValueError(f"{path} needs at least two compatible motion sources for train/val")
-    count = max(1, min(len(sources) - 1, round(len(sources) * val_ratio)))
-    val_sources = set(np.random.default_rng(split_seed).choice(sources, count, replace=False))
-    train = [record for record in records if record.source not in val_sources]
-    val = [record for record in records if record.source in val_sources]
+    train, val = split_motion_sources(path, records, val_ratio=val_ratio, split_seed=split_seed)
     return V2MotionDataset(path, train), V2MotionDataset(path, val), skipped

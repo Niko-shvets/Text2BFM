@@ -7,6 +7,43 @@ import numbers
 
 from tqdm.auto import tqdm
 from humenv.misc.motionlib import MotionBuffer, canonicalize
+from torch.utils.data import Dataset
+
+
+class TaskH5Dataset(Dataset):
+    """Keep the task index in memory and open the HDF5 file in the reader process."""
+
+    def __init__(self, path, records):
+        self.path = Path(path)
+        self.records = records
+        self._file = None
+
+    def __len__(self):
+        return len(self.records)
+
+    def group(self, record_id):
+        if self._file is None:
+            self._file = h5py.File(self.path, "r")
+        return self._file[record_id]
+
+    def close(self):
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def __getstate__(self):
+        return {**self.__dict__, "_file": None}
+
+
+def split_motion_sources(path, records, *, val_ratio, split_seed):
+    sources = sorted({record.source for record in records})
+    if len(sources) < 2:
+        raise ValueError(f"{path} needs at least two compatible motion sources for train/val")
+    count = max(1, min(len(sources) - 1, round(len(sources) * val_ratio)))
+    val_sources = set(np.random.default_rng(split_seed).choice(sources, count, replace=False))
+    train = [record for record in records if record.source not in val_sources]
+    val = [record for record in records if record.source in val_sources]
+    return train, val
 
 
 def is_sequence_mask_key(key: str) -> bool:
