@@ -1,7 +1,7 @@
 """Train or fine-tune the semantic z-VAE with pointwise latents from a frozen FB.
 
-A manifest specifies its own split. With monolithic HDF5, train and validate
-on AMASS records by default.
+A manifest specifies its own split and can be mixed with DATASET_V2.
+With standalone monolithic HDF5, train and validate on AMASS records by default.
 --steps means optimizer updates. Fine-tuning loads trainable weights only and
 starts a fresh optimizer. Use the saved architecture JSON for fine-tuning.
 """
@@ -81,7 +81,7 @@ def initialize_finetune(model, state):
 
 def run(args):
     import torch
-    from torch.utils.data import DataLoader
+    from torch.utils.data import ConcatDataset, DataLoader
     from tqdm.auto import tqdm
     import tex2bfm.models.vae.objectives as base
     from tex2bfm.artifacts import file_sha256
@@ -117,6 +117,9 @@ def run(args):
     steps = args.steps if args.steps is not None else math.ceil(train_cfg.train_steps / train_cfg.batch_size)
     if steps < 1:
         raise ValueError("Optimizer steps must be positive")
+    v2_size = round(train_cfg.batch_size * args.v2_fraction) if args.v2_dataset else 0
+    if args.v2_dataset and not 0 < v2_size < train_cfg.batch_size:
+        raise ValueError("Batch size and V2 fraction must allocate at least one clip from each corpus")
     fb_path = args.fb_source.expanduser().resolve()
     fb = load_fb(fb_path, str(device))
     if vae_cfg.input_width is not None and vae_cfg.input_width != fb.cfg.archi.z_dim:
@@ -127,19 +130,46 @@ def run(args):
         persistent_workers=train_cfg.num_workers > 0,
         collate_fn=partial(collate_online, max_len=train_cfg.max_seq_length, compression=compression),
     )
+    v2_metadata = None
+    v2_val = None
     if args.cache_manifest is not None:
         from tex2bfm.data.generator import open_generator_datasets
-        from tex2bfm.data.shards import GroupLengthBatchSampler
+        from tex2bfm.data.shards import GroupLengthBatchSampler, MixedBatchSampler
 
         source = args.cache_manifest.expanduser().resolve()
         train_data, val_data, _ = open_generator_datasets(source, train_cfg.max_seq_length + 1)
         train_tasks = [record.record_id for record in train_data.records]
         validation_tasks = [record.record_id for record in val_data.records]
+        bones_size = train_cfg.batch_size - v2_size
         sampler = GroupLengthBatchSampler(
-            train_data, batch_size=train_cfg.batch_size, seed=args.seed,
-            epoch_size=steps * train_cfg.batch_size,
+            train_data, batch_size=bones_size, seed=args.seed, epoch_size=steps * bones_size,
         )
-        loader = DataLoader(train_data, batch_sampler=sampler, **loader_options)
+        training_data = train_data
+        if args.v2_dataset:
+            from tex2bfm.models.vae.data import open_semantic_dataset_v2
+
+            v2_path = args.v2_dataset.expanduser().resolve()
+            try:
+                bones_sample = train_data[0]
+                ctxt_dim = np.atleast_2d(bones_sample["ctxt_qwen"]).shape[-1]
+                vtxt_dim = np.asarray(bones_sample["vtxt"]).size
+            finally:
+                train_data.close()
+            v2_train, v2_val, skipped = open_semantic_dataset_v2(
+                v2_path, train_cfg.max_seq_length, obs_dim=fb.cfg.obs_dim, ctxt_dim=ctxt_dim, vtxt_dim=vtxt_dim,
+                val_ratio=args.v2_val_ratio, split_seed=args.v2_split_seed,
+            )
+            v2_sampler = GroupLengthBatchSampler(v2_train, batch_size=v2_size, seed=args.seed + 1,
+                                                 epoch_size=steps * v2_size)
+            sampler = MixedBatchSampler(sampler, v2_sampler, len(train_data))
+            training_data = ConcatDataset([train_data, v2_train])
+            v2_metadata = dict(
+                path=str(v2_path), split_source="source_file", split_seed=args.v2_split_seed,
+                val_ratio=args.v2_val_ratio, fraction=v2_size / train_cfg.batch_size, clips_per_batch=v2_size,
+                train_tasks=[record.record_id for record in v2_train.records],
+                validation_tasks=[record.record_id for record in v2_val.records], skipped=skipped,
+            )
+        loader = DataLoader(training_data, batch_sampler=sampler, **loader_options)
     else:
         from tex2bfm.data.hdf5 import TextMotionBuffer
         from tex2bfm.data.hdf5_sampling import FixedSubsetMotionDataset, TrainMotionDataset
@@ -164,6 +194,7 @@ def run(args):
         val_data = FixedSubsetMotionDataset(buffer, val_indices)
         loader = DataLoader(train_data, batch_size=train_cfg.batch_size, **loader_options)
     val_loader = DataLoader(val_data, batch_size=train_cfg.batch_size, **loader_options)
+    v2_val_loader = DataLoader(v2_val, batch_size=train_cfg.batch_size, **loader_options) if v2_val is not None else None
     iterator = iter(loader)
     first_batch = reencode_batch(next(iterator), fb, str(device), args.fb_batch_size)
     # A callable keeps the frozen FB external to model.train(), optimizer and state_dict.
@@ -198,10 +229,17 @@ def run(args):
         validation="posterior mean, no augmentation", best_metric="recon", actor_loss_weight=0.1)
     if args.cache_manifest is not None:
         metadata.update(split_source="manifest", cache_manifest_sha256=file_sha256(source))
+    if v2_metadata is not None:
+        metadata["dataset_v2"] = v2_metadata
+    if args.best_only:
+        metadata["best_only"] = True
     (output / "run_config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     print(f"{args.mode}: {len(train_tasks)} train / {len(validation_tasks)} validation motions "
           f"({'AMASS' if amass_only else 'all sources'}); "
           f"{steps} optimizer steps, batch={train_cfg.batch_size}, device={device}", flush=True)
+    if v2_metadata is not None:
+        print(f"DATASET_V2: {len(v2_train):,} train / {len(v2_val):,} validation motions; "
+              f"batch={bones_size} Bones + {v2_size} DATASET_V2; skipped {skipped}", flush=True)
     print(f"LR VAE={train_cfg.learning_rate:g}, text={train_cfg.text_learning_rate:g}; online frozen FB z", flush=True)
     best = float("inf")
 
@@ -222,11 +260,10 @@ def run(args):
             vtxt_weight=base._ramped_weight(base_weight=train_cfg.vtxt_weight, step=step,
             warmup_steps=train_cfg.sem_weight_warmup_steps, start_factor=train_cfg.sem_weight_start_factor))
 
-    def validate(step):
-        model.eval()
+    def validate_source(loader, step):
         totals, count = {}, 0
         with torch.no_grad():
-            for index, raw in enumerate(val_loader):
+            for index, raw in enumerate(loader):
                 if train_cfg.val_max_batches > 0 and index >= train_cfg.val_max_batches:
                     break
                 batch = reencode_batch(raw, fb, str(device), args.fb_batch_size)
@@ -240,8 +277,19 @@ def run(args):
         result = {key: value/count for key, value in totals.items()}
         if not result or not all(math.isfinite(value) for value in result.values()):
             raise RuntimeError("Validation produced empty/non-finite metrics")
+        return result
+
+    def validate(step):
+        model.eval()
+        primary = validate_source(val_loader, step)
+        row = dict(step=step, type="val", **primary)
+        if v2_val_loader is not None:
+            v2 = validate_source(v2_val_loader, step)
+            fraction = v2_metadata["fraction"]
+            row.update({key: (1 - fraction) * value + fraction * v2[key] for key, value in primary.items()})
+            row["by_source"] = {"bones": primary, "v2": v2}
         model.train()
-        return dict(step=step, type="val", **result)
+        return row
 
     with (output / "metrics.jsonl").open("a", encoding="utf-8") as log:
         def record(row):
@@ -282,20 +330,32 @@ def run(args):
                 if row["recon"] < best:
                     best = row["recon"]
                     save("best.pt", step)
-            if step % train_cfg.ckpt_every == 0:
+            if not args.best_only and step % train_cfg.ckpt_every == 0:
                 save(f"ckpt_step_{step:09d}.pt", step)
-        save("last.pt", steps)
-    print(f"Saved {output / 'best.pt'} and {output / 'last.pt'}; best validation recon={best:.6f}")
+        if not args.best_only:
+            save("last.pt", steps)
+    if v2_val is not None:
+        v2_train.close()
+        v2_val.close()
+    checkpoints = str(output / "best.pt")
+    if not args.best_only:
+        checkpoints += f" and {output / 'last.pt'}"
+    print(f"Saved {checkpoints}; best validation recon={best:.6f}")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("scratch", "finetune"), required=True)
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--dataset", type=Path)
     inputs.add_argument("--cache-manifest", type=Path)
+    parser.add_argument("--v2-dataset", type=Path, help="Mix DATASET_V2 with a Bones --cache-manifest")
+    parser.add_argument("--v2-fraction", type=float, default=.5)
+    parser.add_argument("--v2-val-ratio", type=float, default=.1)
+    parser.add_argument("--v2-split-seed", type=int, default=42)
     parser.add_argument("--fb-source", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, required=True)
+    parser.add_argument("--best-only", action="store_true", help="Save best.pt as the only model checkpoint")
     parser.add_argument("--init-checkpoint", type=Path, help="Old semantic/VAE checkpoint, finetune only")
     parser.add_argument("--vae-config", type=Path, default=os.environ.get("VAE_MODEL_CFG_JSON") or None)
     parser.add_argument("--train-config", type=Path, default=os.environ.get("VAE_SEM_TRAIN_CFG_JSON") or None)
@@ -311,8 +371,8 @@ def main():
     parser.add_argument("--split-seed", type=int, default=42)
     parser.add_argument("--val-ratio", type=float, default=.1)
     parser.add_argument("--all-sources", action="store_true",
-                        help="Use every HDF5 source in both splits")
-    args = parser.parse_args()
+                        help="Use every source in both splits of a standalone --dataset")
+    args = parser.parse_args(argv)
     if args.mode == "finetune" and (not args.init_checkpoint or not args.vae_config):
         parser.error("finetune requires --init-checkpoint and the saved --vae-config")
     if args.mode == "scratch" and args.init_checkpoint:
@@ -321,6 +381,11 @@ def main():
         parser.error("--fb-batch-size must be positive and 0 < --val-ratio < 1")
     if args.cache_manifest is not None and args.all_sources:
         parser.error("Manifest training uses the declared split without an AMASS filter")
+    if args.v2_dataset is not None:
+        if args.cache_manifest is None:
+            parser.error("--v2-dataset requires --cache-manifest. For standalone HDF5 use --dataset")
+        if not (0 < args.v2_fraction < 1 and 0 < args.v2_val_ratio < 1 and 0 <= args.v2_split_seed < 2**32):
+            parser.error("V2 fractions must be in (0, 1) and the split seed must be in [0, 2**32)")
     run(args)
 
 
