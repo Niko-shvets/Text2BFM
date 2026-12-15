@@ -1,0 +1,38 @@
+{
+  "rephrase_raise_right_walk_forward": {
+    "a_then_b": ["After raising their right hand overhead, the person walks forward.", ["raise_right", "walk_forward"]],
+    "b_then_a": ["After walking forward, the person raises their right hand overhead.", ["walk_forward", "raise_right"]]
+  },
+  "rephrase_raise_left_walk_forward": {
+    "a_then_b": ["Before walking straight ahead, the person lifts their left hand above their head.", ["raise_left", "walk_forward"]],
+    "b_then_a": ["Before lifting their left hand above their head, the person walks straight ahead.", ["walk_forward", "raise_left"]]
+  },
+  "rephrase_raise_right_walk_backward": {
+    "a_then_b": ["Someone lifts their right hand over their head, then takes a few steps backward.", ["raise_right", "walk_backward"]],
+    "b_then_a": ["Someone takes a few steps backward, then lifts their right hand over their head.", ["walk_backward", "raise_right"]]
+  },
+  "rephrase_raise_left_walk_backward": {
+    "a_then_b": ["First the person reaches overhead with their left hand. Next they walk backward.", ["raise_left", "walk_backward"]],
+    "b_then_a": ["First the person walks backward. Next they reach overhead with their left hand.", ["walk_backward", "raise_left"]]
+  },
+  "raise_right_turn_left": {
+    "a_then_b": ["A person raises their right hand above their head and then turns to the left.", ["raise_right", "turn_left"]],
+    "b_then_a": ["A person turns to the left and then raises their right hand above their head.", ["turn_left", "raise_right"]]
+  },
+  "raise_right_turn_right": {
+    "a_then_b": ["A person raises their right hand above their head and then turns to the right.", ["raise_right", "turn_right"]],
+    "b_then_a": ["A person turns to the right and then raises their right hand above their head.", ["turn_right", "raise_right"]]
+  },
+  "raise_left_turn_left": {
+    "a_then_b": ["A person raises their left hand above their head and then turns to the left.", ["raise_left", "turn_left"]],
+    "b_then_a": ["A person turns to the left and then raises their left hand above their head.", ["turn_left", "raise_left"]]
+  },
+  "raise_left_turn_right": {
+    "a_then_b": ["A person raises their left hand above their head and then turns to the right.", ["raise_left", "turn_right"]],
+    "b_then_a": ["A person turns to the right and then raises their left hand above their head.", ["turn_right", "raise_left"]]
+  },
+  "turn_control": {
+    "left": ["A person turns to the left.", ["turn_left"]],
+    "right": ["A person turns to the right.", ["turn_right"]]
+  }
+}

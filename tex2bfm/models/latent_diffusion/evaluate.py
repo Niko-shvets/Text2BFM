@@ -51,6 +51,34 @@ def temporal_suite(probes):
     return expanded, phases
 
 
+def explicit_temporal_pairs(probes, path):
+    """Keep the A prompts and add C using the supplied ordered local sentences."""
+    local_prompts = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(local_prompts, dict) or not local_prompts:
+        raise ValueError("--temporal-phases needs a nonempty object of named pairs")
+    expanded = dict(probes)
+    phases = {}
+    for name, local in local_prompts.items():
+        if name not in probes or not isinstance(local, dict) or local.keys() != probes[name].keys():
+            raise ValueError(f"Phase labels must match the prompt variants for {name}")
+        first, second = (item[1] for item in probes[name].values())
+        if len(first) != 2 or len(set(first)) != 2 or second != first[::-1]:
+            raise ValueError(f"Expected two distinct events in both orders for {name}")
+        for label, texts in local.items():
+            if (not isinstance(texts, list) or len(texts) != 2
+                    or any(not isinstance(text, str) or not text.strip() for text in texts)):
+                raise ValueError(f"Expected two nonempty local sentences for {name}/{label}")
+        a, b = (local[label] for label in probes[name])
+        if a == b or a != b[::-1]:
+            raise ValueError(f"Local sentences must reverse with the event order for {name}")
+        key = "mix_" + name
+        if key in expanded:
+            raise ValueError(f"Duplicate temporal probe {key}")
+        expanded[key] = probes[name]
+        phases[key] = local
+    return expanded, phases
+
+
 def reference_summary(rows):
     def group_summary(group):
         labels = dict.fromkeys(label for row in group for label in row["scores"])
@@ -258,7 +286,8 @@ def run(args):
             "cfg": args.cfg, "inference_steps": args.inference_steps, "env_seed": args.env_seed,
             "prompt_steps": args.prompt_steps, "probes": args.probes, "disable_plan": args.disable_plan,
             **({"temporal": {"local_prompts": args.phases, "local_weight": .75, "blend_tokens": 3,
-                             "logged_plan": "full_prompt_head"}} if args.phases else {}),
+                             "logged_plan": "full_prompt_head",
+                             **({"explicit_phases": True} if args.temporal_phases else {})}} if args.phases else {}),
             **({"adapter_checkpoint": summary["adapter_checkpoint"]} if adapter is not None else {}),
         })
         if clips:
@@ -300,8 +329,11 @@ def main(argv=None):
     parser.add_argument("--task", action="append", help="Repeat to select fixed reference record IDs")
     parser.add_argument("--cases-per-category", type=int, default=8)
     parser.add_argument("--prompts", type=Path, action="append", help="Repeat to merge files of paired prompts")
-    parser.add_argument("--temporal-suite", action="store_true",
-                        help="Add temporal and reversed masks for scripts/b_quality_probes.json")
+    temporal = parser.add_mutually_exclusive_group()
+    temporal.add_argument("--temporal-suite", action="store_true",
+                          help="Add temporal and reversed masks for scripts/b_quality_probes.json")
+    temporal.add_argument("--temporal-phases", type=Path,
+                          help="Add masked versions of selected --prompts pairs using explicit local sentences in JSON")
     parser.add_argument("--prompt-steps", type=int, default=120)
     parser.add_argument("--inference-steps", type=int, default=50)
     parser.add_argument("--cfg", type=float, nargs="+", default=[1.])
@@ -339,12 +371,15 @@ def main(argv=None):
         for path in args.prompts or defaults:
             args.probes.update(load_probes(path))
     args.phases = {}
-    if args.temporal_suite:
+    if args.temporal_suite or args.temporal_phases:
         if not args.free_only or args.cfg != [1.] or args.adapter_checkpoint:
-            parser.error("--temporal-suite requires --free-only --cfg 1 without an adapter")
+            parser.error("Temporal masks require --free-only --cfg 1 without an adapter")
         try:
-            args.probes, args.phases = temporal_suite(args.probes)
-        except ValueError as exc:
+            if args.temporal_phases:
+                args.probes, args.phases = explicit_temporal_pairs(args.probes, args.temporal_phases)
+            else:
+                args.probes, args.phases = temporal_suite(args.probes)
+        except (OSError, ValueError) as exc:
             parser.error(str(exc))
     run(args)
 

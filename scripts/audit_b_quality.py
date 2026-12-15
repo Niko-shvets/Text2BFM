@@ -125,14 +125,33 @@ def turn_stats(rows):
                                 for g in by(rows, "prompt")})
 
 
-def report(rows):
+def paired_temporal(rows, probes):
+    groups = defaultdict(dict)
+    for pair in by(rows, "probe", "seed"):
+        probe, seed = pair[0]["probe"], pair[0]["seed"]
+        groups[probe][seed] = all(row["scores"]["measured_order_ok"] for row in pair)
+
+    per_probe = {}
+    for probe in sorted(probes):
+        plain, mix = groups[probe], groups["mix_" + probe]
+        if not plain or plain.keys() != mix.keys():
+            raise ValueError(f"Temporal masks must use the same seeds as their control for {probe}")
+        per_probe[probe] = dict(pairs=len(plain), a_strict=sum(plain.values()), c_strict=sum(mix.values()),
+                                c_only=sum(mix[s] and not plain[s] for s in plain),
+                                a_only=sum(plain[s] and not mix[s] for s in plain))
+    totals = {key: sum(stats[key] for stats in per_probe.values())
+              for key in ("pairs", "a_strict", "c_strict", "c_only", "a_only")}
+    return dict(totals, by_probe=per_probe)
+
+
+def report(rows, temporal_probes=()):
     ordered = [r for r in rows if len(r["expected_events"]) == 2]
     result = dict(rollouts=len(rows), completed=sum(r["scores"]["completed"] for r in rows))
     if ordered:
         result["composition"] = composition(ordered)
         result["templates"] = {}
         for name, prefix in (("plain", ""), ("bones", "bones_"), ("mix", "mix_"), ("reverse", "reverse_")):
-            probes = {prefix + key for key in HAND_WALK}
+            probes = {prefix + key for key in (temporal_probes or HAND_WALK)}
             subset = [r for r in ordered if r["probe"] in probes]
             if subset:
                 result["templates"][name] = composition(subset)
@@ -143,6 +162,8 @@ def report(rows):
                                                row["scores"]["completed"])
                         reversed_rows.append(dict(row, scores=flipped))
                     result["templates"][name]["strict_reversed"] = composition(reversed_rows)["strict"]
+        if temporal_probes:
+            result["paired_temporal"] = paired_temporal(ordered, temporal_probes)
         if any("bend" in r["expected_events"] for r in ordered):
             result["strict_by_bend_cm"] = {cm: bend_sensitivity(ordered, cm / 100) for cm in (14, 12, 10, 8)}
         for event, sign in (("walk_forward", 1), ("walk_backward", -1)):
@@ -189,7 +210,10 @@ def main():
         signature = current
         seeds.update(config["sample_seeds"])
         rows.extend(batch)
-    result = report(rows)
+    temporal = signature.get("temporal", {})
+    temporal_probes = ({name.removeprefix("mix_") for name in temporal["local_prompts"]}
+                       if temporal.get("explicit_phases") else ())
+    result = report(rows, temporal_probes)
     result["reference_by_export"] = {
         str(d): reference_stats(d / "references/results.jsonl")
         for d in args.exports if (d / "references/results.jsonl").is_file()
