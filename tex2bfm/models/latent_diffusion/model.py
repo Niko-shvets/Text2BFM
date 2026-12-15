@@ -154,7 +154,7 @@ class LatentDiffusion(nn.Module):
             h = block(h, condition, mask)
         return self.output(h).float().masked_fill(~mask[..., None], 0), root
 
-    def loss(self, batch, *, cfg_dropout=0.1, generator=None, command_loss=None):
+    def loss(self, batch, *, cfg_dropout=0.1, generator=None, command_loss=None, decoded_loss=None):
         latent, lengths = batch["latent"], batch["lengths"]
         frames = interval_frames(lengths, latent.shape[1], self.compression)
         mask = frames > 0
@@ -184,7 +184,11 @@ class LatentDiffusion(nn.Module):
             yaw = (clip_mean(window_error[..., 2:], short_mask) + whole_error[:, 2]) / (1 + has_short)
             losses.update(xy=xy.mean(), yaw=yaw.mean())
             total = total + .25 * losses["root"] + .10 * (losses["xy"] + losses["yaw"])
-        if self.config.variant == "D":
+        if decoded_loss is not None:
+            extra, terms = decoded_loss(prediction * self.latent_std + self.latent_mean, batch, alpha)
+            total = total + extra
+            losses.update(terms)
+        elif self.config.variant == "D":
             if command_loss is None:
                 raise ValueError("Variant D needs the frozen VAE/FB command loss")
             commands, velocity = command_loss(prediction * self.latent_std + self.latent_mean, batch)

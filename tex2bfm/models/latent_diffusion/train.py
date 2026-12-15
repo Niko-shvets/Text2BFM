@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 from dataclasses import asdict
+from functools import partial
 import json
 import math
 from pathlib import Path
@@ -28,31 +29,31 @@ from .text import caption_index, load_or_encode, read_cached_vectors
 
 
 @torch.no_grad()
-def fit_normalization(loader, model, codec, schema):
+def fit_normalization(loader, model, codec, schema, *, fit_motion=True, fit_commands=False):
     stats = {
         "latent": RunningReferenceStats(model.latent_dim),
         "root": RunningReferenceStats(4),
         "local": RunningReferenceStats(4),
         "short": RunningReferenceStats(3),
         "whole": RunningReferenceStats(3),
-    }
-    use_commands = model.config.variant == "D"
-    if use_commands:
+    } if fit_motion else {}
+    if fit_commands:
         stats.update(z=RunningReferenceStats(len(codec.z_std)), delta=RunningReferenceStats(len(codec.z_std)))
     for raw in tqdm(loader, desc="Fitting train normalization", unit="batch"):
         batch = codec.prepare(raw)
-        frames = interval_frames(batch["lengths"], batch["latent"].shape[1], codec.compression)
-        dt = frames / model.config.fps
-        mask = frames > 0
-        stats["latent"].update(batch["latent"][mask].cpu().numpy())
-        if model.root_head is not None:
-            root = batch["root"]
-            stats["root"].update(root[mask].cpu().numpy())
-            stats["local"].update(local_root(root, dt)[mask].cpu().numpy())
-            short, short_mask, whole = window_displacements(integrate_root(root, dt), mask, model.window)
-            stats["short"].update(short[short_mask].cpu().numpy())
-            stats["whole"].update(whole.cpu().numpy())
-        if use_commands:
+        if fit_motion:
+            frames = interval_frames(batch["lengths"], batch["latent"].shape[1], codec.compression)
+            dt = frames / model.config.fps
+            mask = frames > 0
+            stats["latent"].update(batch["latent"][mask].cpu().numpy())
+            if model.root_head is not None:
+                root = batch["root"]
+                stats["root"].update(root[mask].cpu().numpy())
+                stats["local"].update(local_root(root, dt)[mask].cpu().numpy())
+                short, short_mask, whole = window_displacements(integrate_root(root, dt), mask, model.window)
+                stats["short"].update(short[short_mask].cpu().numpy())
+                stats["whole"].update(whole.cpu().numpy())
+        if fit_commands:
             z = batch["z"]
             valid = raw["mask"].to(z.device)
             stats["z"].update(z[valid].cpu().numpy())
@@ -70,6 +71,47 @@ def fit_normalization(loader, model, codec, schema):
             getattr(model, f"{name}_mean").copy_(torch.from_numpy(result.mean))
         owner = codec if name in ("z", "delta") else model
         getattr(owner, f"{name}_std").copy_(torch.from_numpy(result.std))
+
+
+def load_reference_model(path, fps, codec, hashes):
+    from tex2bfm.models.rollout_surrogate.data import ReferenceCollator
+    from tex2bfm.models.rollout_surrogate.model import RolloutReferenceModel
+
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    expected = dict(format="rollout_reference_v1", fps=fps, fb_sha256=hashes["fb_weights"],
+                    fb_config_sha256=hashes["fb_config"])
+    for key, value in expected.items():
+        if checkpoint.get(key) != value:
+            raise ValueError(f"Reference model differs from the diffusion stack in {key}")
+    probe = ReferenceCollator(fps).builder
+    with closing(probe.environment):
+        schema = probe.schema
+    config = checkpoint["model_config"]
+    if checkpoint["schema"] != schema.to_dict() or config["z_dim"] != codec.fb.cfg.archi.z_dim:
+        raise ValueError("Reference model uses a different HumEnv schema or FB latent width")
+    reference = RolloutReferenceModel(schema, fps, **config)
+    reference.load_state_dict(checkpoint.pop("model_state"), strict=True)
+    metadata = dict(path=str(path.resolve()), sha256=file_sha256(path), epoch=checkpoint["epoch"],
+                    same_vae=(checkpoint.get("vae_sha256"), checkpoint.get("vae_config_sha256"))
+                    == (hashes["vae_weights"], hashes["vae_config"]),
+                    penalize_incomplete=checkpoint["has_incomplete"])
+    return reference.to(codec.device).eval().requires_grad_(False), ReferenceCollator(fps), metadata
+
+
+def decoded_execution_loss(latent, batch, alpha, *, codec, reference_model, reference_weight,
+                           yaw_weight, penalize_incomplete, max_samples):
+    lengths = batch["lengths"]
+    z = codec.decode(latent, lengths.tolist())
+    commands, velocity = codec.context_losses(z, batch)
+    terms = dict(z=(alpha * commands).mean(), delta_z=(alpha * velocity).mean(), reference=z.new_zeros(()))
+    if reference_weight > 0:
+        mask = torch.arange(z.shape[1], device=z.device) < lengths[:, None]
+        terms["reference"] = reference_model.generator_loss(
+            z, mask, alpha, reference=batch["reference"], reference_mask=batch["reference_mask"],
+            initial_state=batch["initial_state"], time_min=.5, time_max=1., max_samples=max_samples,
+            penalize_incomplete=penalize_incomplete, yaw_weight=yaw_weight,
+        )
+    return .10 * terms["z"] + .05 * terms["delta_z"] + reference_weight * terms["reference"], terms
 
 
 def make_schedule(optimizer, config):
@@ -149,24 +191,39 @@ def run(args, model_config, training):
     # Release the language model before allocating the training model on the GPU.
     del encoder
     codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device, args.fb_batch_size)
+    reference_model = reference_collator = reference_metadata = None
+    if args.reference_model is not None:
+        reference_model, reference_collator, reference_metadata = load_reference_model(
+            args.reference_model, model_config.fps, codec, hashes,
+        )
+        reference_metadata.update(weight=args.reference_loss_weight, yaw_weight=args.reference_yaw_weight,
+                                  warmup_steps=args.reference_warmup_steps, ramp_steps=args.reference_ramp_steps,
+                                  max_samples=args.reference_max_samples, min_signal_power=.5)
+        print(f"Using frozen z-to-R model from {args.reference_model} (same VAE: {reference_metadata['same_vae']})",
+              flush=True)
 
     steps, batch_size = training["steps"], training["batch_size"]
-    collator = make_collator(codec, model_config, schema)
+    stats_collator = make_collator(codec, model_config, schema)
+    collator = make_collator(codec, model_config, schema, reference_collator=reference_collator,
+                            reference_max_samples=args.reference_max_samples)
     loader_options = dict(batch_size=batch_size, collate_fn=collator)
     # Fit on the same recorded subset in A/B/C/D. The seed also fixes the common model weights.
     torch.manual_seed(args.seed)
     model = LatentDiffusion(model_config, codec.vae.latent_dim, OnlineTextEncoder.global_dim, codec.compression).to(device)
+    use_commands = model_config.variant == "D" or reference_model is not None
     if parent:
         model.load_state_dict(parent["model_state"], strict=True)
         stats_records = parent["stats_record_ids"]
-        if model_config.variant == "D":
-            scales = parent["command_scales"]
-            codec.z_std.copy_(torch.tensor(scales["z"], device=device))
-            codec.delta_std.copy_(torch.tensor(scales["delta_z"], device=device))
-    else:
+    scales = parent.get("command_scales") if parent and use_commands else None
+    if scales is not None:
+        codec.z_std.copy_(torch.tensor(scales["z"], device=device))
+        codec.delta_std.copy_(torch.tensor(scales["delta_z"], device=device))
+    if parent is None or (use_commands and scales is None):
         stats_indices = sorted(rng.choice(len(train), min(len(train), training["stats_clips"]), replace=False))
-        fit_normalization(DataLoader(Subset(train, stats_indices), **loader_options), model, codec, schema)
-        stats_records = [train.records[i].record_id for i in stats_indices]
+        stats_loader = DataLoader(Subset(train, stats_indices), batch_size=batch_size, collate_fn=stats_collator)
+        fit_normalization(stats_loader, model, codec, schema, fit_motion=parent is None, fit_commands=use_commands)
+        if parent is None:
+            stats_records = [train.records[i].record_id for i in stats_indices]
     train.close()
     ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(training["ema_decay"])).eval()
     optimizer = torch.optim.AdamW(model.parameters(), lr=training["learning_rate"], weight_decay=training["weight_decay"])
@@ -218,8 +275,11 @@ def run(args, model_config, training):
         "stats_record_ids": stats_records,
         "val_record_ids": [val.records[i].record_id for i in val_indices],
     }
-    if model_config.variant == "D":
+    if use_commands:
         provenance["command_scales"] = {"z": codec.z_std.tolist(), "delta_z": codec.delta_std.tolist()}
+    if reference_metadata is not None:
+        provenance["reference_loss"] = reference_metadata
+        provenance["best_metric"] = "loss"
     if parent:
         provenance["warm_start"] = {"checkpoint": str(args.init_checkpoint.resolve()), "step": parent["step"],
                                     "sha256": file_sha256(args.init_checkpoint)}
@@ -233,25 +293,32 @@ def run(args, model_config, training):
         }
 
     command_loss = codec.command_loss if model_config.variant == "D" else None
+    decoded_loss = None
+    if reference_model is not None:
+        decoded_loss = partial(decoded_execution_loss, codec=codec, reference_model=reference_model,
+                               yaw_weight=args.reference_yaw_weight, max_samples=args.reference_max_samples,
+                               penalize_incomplete=reference_metadata["penalize_incomplete"])
     use_amp = device.type == "cuda" and args.amp_dtype == "bfloat16"
     train_noise = torch.Generator(device=device).manual_seed(args.seed)
     caption_sources = {False: vectors, True: v2_vectors}
 
-    def batch_loss(active_model, raw, random, cfg_dropout):
+    def batch_loss(active_model, raw, random, cfg_dropout, reference_weight):
         batch = codec.prepare(raw)
         batch["text"] = torch.stack([
             caption_sources[is_v2].vectors[caption_sources[is_v2].indices[text]]
             for text, is_v2 in zip(raw["text"], raw["dataset_v2"], strict=True)
         ]).to(device, dtype=torch.float32)
+        decoded = partial(decoded_loss, reference_weight=reference_weight) if decoded_loss is not None else None
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
-            return active_model.loss(batch, cfg_dropout=cfg_dropout, generator=random, command_loss=command_loss)
+            return active_model.loss(batch, cfg_dropout=cfg_dropout, generator=random, command_loss=command_loss,
+                                     decoded_loss=decoded)
 
     @torch.no_grad()
     def validate(loader):
         random = torch.Generator(device=device).manual_seed(args.val_seed)
         totals, count = {}, 0
         for raw in loader:
-            loss, terms = batch_loss(ema.module, raw, random, 0)
+            loss, terms = batch_loss(ema.module, raw, random, 0, args.reference_loss_weight)
             size = len(raw["lengths"])
             for name, value in {"loss": loss, **terms}.items():
                 totals[name] = totals.get(name, 0.) + float(value) * size
@@ -280,8 +347,10 @@ def run(args, model_config, training):
                 payload["val_by_source"] = by_source
             if not args.best_only:
                 save_checkpoint(output / f"ckpt_step_{step:09d}.pt", payload)
-            tqdm.write(f"Validation {step}: " + ", ".join(f"{name} m={result['m']:.5f}" for name, result in by_source.items()))
-            return metrics["m"], payload
+            metric = "loss" if decoded_loss is not None else "m"
+            tqdm.write(f"Validation {step}: " + ", ".join(
+                f"{name} {metric}={result[metric]:.5f}" for name, result in by_source.items()))
+            return metrics[metric], payload
 
         if args.init_checkpoint is not None:
             best, payload = validate_and_save(0)
@@ -292,8 +361,10 @@ def run(args, model_config, training):
             optimizer.zero_grad(set_to_none=True)
             lr = optimizer.param_groups[0]["lr"]
             totals = {}
+            ramp = min(1., max(0, step - args.reference_warmup_steps) / max(1, args.reference_ramp_steps))
+            reference_weight = args.reference_loss_weight * ramp
             for _ in range(args.accumulate):
-                loss, terms = batch_loss(model, next(batches), train_noise, training["cfg_dropout"])
+                loss, terms = batch_loss(model, next(batches), train_noise, training["cfg_dropout"], reference_weight)
                 (loss / args.accumulate).backward()
                 for name, value in {"loss": loss, **terms}.items():
                     totals[name] = totals.get(name, value.detach().new_zeros(())) + value.detach() / args.accumulate
@@ -304,6 +375,8 @@ def run(args, model_config, training):
             if step == 1 or step % 50 == 0 or step == steps:
                 metrics = {name: float(value) for name, value in totals.items()}
                 row = dict(step=step, type="train", lr=lr, grad_norm=float(grad_norm), **metrics)
+                if decoded_loss is not None:
+                    row["reference_weight"] = reference_weight
                 log.write(json.dumps(row, allow_nan=False) + "\n")
                 log.flush()
                 progress.set_postfix(loss=f"{metrics['loss']:.4f}")
@@ -314,6 +387,8 @@ def run(args, model_config, training):
                     save_checkpoint(output / "best.pt", payload)
     train.close()
     val.close()
+    if reference_collator is not None:
+        reference_collator.close()
     if v2_train is not None:
         v2_train.close()
         v2_val.close()
@@ -328,6 +403,12 @@ def parse_args(argv=None):
     parser.add_argument("--variant", choices=("A", "B", "C", "D"))
     parser.add_argument("--init-checkpoint", type=Path, help="Fine-tune a saved generator with a fresh optimizer")
     parser.add_argument("--best-only", action="store_true", help="Save best.pt without numbered validation checkpoints")
+    parser.add_argument("--reference-model", type=Path, help="Train with command and execution losses through a frozen z-to-R model")
+    parser.add_argument("--reference-loss-weight", type=float, default=.1)
+    parser.add_argument("--reference-yaw-weight", type=float, default=0.)
+    parser.add_argument("--reference-warmup-steps", type=int, default=0)
+    parser.add_argument("--reference-ramp-steps", type=int, default=1000)
+    parser.add_argument("--reference-max-samples", type=int, default=4, help="Maximum reference clips per microbatch")
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--v2-dataset", type=Path, help="Mix compatible clips from DATASET_V2.hdf5")
     parser.add_argument("--v2-text-cache", type=Path)
@@ -383,6 +464,14 @@ def parse_args(argv=None):
         parser.error(str(error))
     if args.num_workers < 0 or min(args.accumulate, args.text_batch_size, args.fb_batch_size) < 1:
         parser.error("Use nonnegative workers and positive accumulation and encoder batch sizes")
+    if args.reference_model is not None:
+        if not (math.isfinite(args.reference_loss_weight) and args.reference_loss_weight > 0
+                and math.isfinite(args.reference_yaw_weight) and args.reference_yaw_weight >= 0):
+            parser.error("Use a positive finite reference loss weight and a nonnegative finite yaw weight")
+        if not 0 <= args.reference_warmup_steps < training["steps"] or args.reference_ramp_steps < 0:
+            parser.error("Reference warmup must leave training steps for the R loss; ramp cannot be negative")
+        if args.reference_max_samples < 1:
+            parser.error("--reference-max-samples must be positive")
     if min(args.seed, args.val_seed) < 0 or max(args.seed, args.val_seed) >= 2**32:
         parser.error("Seeds must be in [0, 2**32)")
     if args.v2_dataset is not None:

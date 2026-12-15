@@ -42,7 +42,8 @@ def root_targets(qpos, compression, fps, root_start):
     return torch.from_numpy(np.column_stack((xy, omega, xyz[nodes[1:], 2])).astype(np.float32))
 
 
-def collate_clips(samples, *, max_steps, compression, fps, root_start, nq):
+def collate_clips(samples, *, max_steps, compression, fps, root_start, nq, reference_collator=None,
+                  reference_max_samples=None):
     for sample in samples:
         length = sample["z_length"] + 1
         qpos = sample["qpos"]
@@ -55,6 +56,8 @@ def collate_clips(samples, *, max_steps, compression, fps, root_start, nq):
     batch["root"] = pad_sequence([
         root_targets(sample["qpos"], compression, fps, root_start) for sample in samples
     ], batch_first=True)
+    if reference_collator is not None:
+        reference_collator.add_generator_targets(batch, samples, max_samples=reference_max_samples)
     return batch
 
 
@@ -99,12 +102,16 @@ class MotionCodec:
         latent = apply_at_clip_length(posterior_mean, z, padded, tokens)
         if not torch.isfinite(latent).all():
             raise ValueError("Frozen VAE produced non-finite motion latents")
-        return {
+        prepared = {
             "latent": latent,
             "z": z,
             "lengths": batch["lengths"].to(self.device),
             "root": batch["root"].to(self.device),
         }
+        for key in ("reference", "reference_mask", "initial_state"):
+            if key in batch:
+                prepared[key] = batch[key].to(self.device, non_blocking=True)
+        return prepared
 
     def decode(self, latent, lengths):
         tokens, padded = self._sizes(lengths)
@@ -113,10 +120,12 @@ class MotionCodec:
             return self.fb.project_z(z[:, :max(lengths)])
 
     def command_loss(self, latent, batch):
+        return self.context_losses(self.decode(latent, batch["lengths"].tolist()), batch)
+
+    def context_losses(self, predicted, batch):
         lengths = batch["lengths"]
-        predicted = self.decode(latent, lengths.tolist())
         target = batch["z"][:, :predicted.shape[1]]
-        valid = torch.arange(predicted.shape[1], device=latent.device) < lengths[:, None]
+        valid = torch.arange(predicted.shape[1], device=predicted.device) < lengths[:, None]
         error = predicted - target
         z = F.smooth_l1_loss(error / self.z_std, torch.zeros_like(error), reduction="none")
         delta = error.diff(dim=1)
@@ -124,9 +133,10 @@ class MotionCodec:
         return clip_mean(z, valid), clip_mean(dz, valid[:, 1:] & valid[:, :-1])
 
 
-def make_collator(codec, config, schema):
+def make_collator(codec, config, schema, *, reference_collator=None, reference_max_samples=None):
     return partial(collate_clips, max_steps=config.max_steps, compression=codec.compression,
-                   fps=config.fps, root_start=schema.root_joint.qpos_start, nq=schema.nq)
+                   fps=config.fps, root_start=schema.root_joint.qpos_start, nq=schema.nq,
+                   reference_collator=reference_collator, reference_max_samples=reference_max_samples)
 
 
 def humenv_schema(env, fps):

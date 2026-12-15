@@ -18,6 +18,16 @@ class ReferenceCollator:
         # Created on first use in each DataLoader worker.
         return ReferenceMotionBuilder.from_humenv(ReferenceMotionBuilderConfig(fps=self.fps, mode="fast"))
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("builder", None)
+        return state
+
+    def close(self):
+        builder = self.__dict__.pop("builder", None)
+        if builder is not None and builder.environment is not None:
+            builder.environment.close()
+
     def encode(self, qpos, qvel):
         """R[t] describes the state after command t and its incoming planar step."""
         schema = self.builder.schema
@@ -70,12 +80,19 @@ class ReferenceCollator:
     def generator_batch(self, samples, max_len, compression, *, include_text_features=True):
         batch = collate_online(samples, max_len=max_len, compression=compression,
                                include_text_features=include_text_features)
+        return self.add_generator_targets(batch, samples)
+
+    def add_generator_targets(self, batch, samples, *, max_samples=None):
         schema = self.builder.schema
         batch["reference"] = torch.zeros((*batch["mask"].shape, schema.r_gen_dim))
         batch["reference_mask"] = torch.zeros_like(batch["mask"])
         batch["initial_state"] = torch.zeros((len(samples), schema.nq + schema.nv))
-        for i, length in enumerate(batch["mask"].sum(1).tolist()):
-            sample = samples[i]
+        lengths = batch["mask"].sum(1).tolist()
+        indices = range(len(samples))
+        if max_samples is not None and max_samples < len(samples):
+            indices = np.linspace(0, len(samples) - 1, num=max_samples, dtype=int)
+        for i in indices:
+            sample, length = samples[i], lengths[i]
             if "qpos" not in sample or "qvel" not in sample:
                 continue
             qpos, qvel = np.asarray(sample["qpos"]), np.asarray(sample["qvel"])
