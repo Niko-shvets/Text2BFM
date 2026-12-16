@@ -9,6 +9,8 @@ from torch.nn import functional as F
 
 
 CHECKPOINT_FORMAT = "latent_diffusion_v1"
+MIX_LOCAL_WEIGHT = .75
+MIX_BLEND_TOKENS = 3
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,25 @@ class DenoiserConfig:
 def interval_frames(lengths, tokens, compression):
     starts = torch.arange(tokens, device=lengths.device) * compression
     return (lengths[:, None] - starts).clamp(0, compression)
+
+
+def phase_transitions(frames, boundaries, compression):
+    """Linear crossfades at phase boundaries, measured in motion frames."""
+    midpoint = frames.cumsum(1) - frames / 2
+    offset = midpoint[:, :, None] - boundaries[:, None, :]
+    return (.5 + offset / (MIX_BLEND_TOKENS * compression)).clamp(0, 1)
+
+
+def mix_predictions(predictions, transitions):
+    """Combine the full caption and ordered local predictions on one shared noisy latent."""
+    full, first, second, *rest = predictions.chunk(transitions.shape[-1] + 2)
+    local = torch.lerp(first, second, transitions[..., :1])
+    # Differences of consecutive ramps give nonnegative phase weights even for short phases.
+    previous = second
+    for i, current in enumerate(rest, start=1):
+        local = local + (current - previous) * transitions[..., i:i + 1]
+        previous = current
+    return torch.lerp(full, local, MIX_LOCAL_WEIGHT)
 
 
 def integrate_root(root, dt):
@@ -177,7 +198,21 @@ class LatentDiffusion(nn.Module):
             h = block(h, condition, mask)
         return self.output(h).float().masked_fill(~mask[..., None], 0), root
 
-    def loss(self, batch, *, cfg_dropout=0.1, generator=None, command_loss=None, decoded_loss=None):
+    @torch.no_grad()
+    def mixed_target(self, noisy, step, lengths, text, vectors, spans):
+        """One teacher denoising step at the student's noise level and annotated boundaries."""
+        copies = 1 + vectors.shape[1]
+        captions = torch.cat((text, vectors.transpose(0, 1).flatten(0, 1)))
+        prediction, _ = self(noisy.repeat(copies, 1, 1), step.repeat(copies),
+                             self.text_projection(captions), lengths.repeat(copies))
+        frames = interval_frames(lengths, noisy.shape[1], self.compression)
+        transitions = phase_transitions(frames, spans[:, 1:, 0], self.compression)
+        # A two-phase clip may share a batch with a padded third caption.
+        padding = spans[:, 1:, 1] <= spans[:, 1:, 0]
+        return mix_predictions(prediction, transitions.masked_fill(padding[:, None], 0))
+
+    def loss(self, batch, *, cfg_dropout=0.1, generator=None, command_loss=None, decoded_loss=None,
+             teacher=None, distill_weight=0.):
         latent, lengths = batch["latent"], batch["lengths"]
         frames = interval_frames(lengths, latent.shape[1], self.compression)
         mask = frames > 0
@@ -193,9 +228,26 @@ class LatentDiffusion(nn.Module):
         if self.config.phase_conditioning and "phase_spans" in batch:
             local_condition = self.phase_features(batch["phase_vectors"], batch["phase_spans"], latent.shape[1])
             local_condition = local_condition.masked_fill(dropped[:, None, None], 0)
+        teacher_prediction = None
+        if teacher is not None:
+            spans = batch["phase_spans"]
+            annotated = (spans[..., 1] > spans[..., 0]).sum(1) >= 2
+            selected = (annotated & ~dropped).nonzero(as_tuple=True)[0]
+            if len(selected):
+                teacher_prediction = teacher.mixed_target(
+                    noisy[selected], step[selected], lengths[selected], batch["text"][selected],
+                    batch["phase_vectors"][selected], spans[selected],
+                )
         prediction, root = self(noisy, step, condition, lengths, local_condition=local_condition)
         losses = {"m": clip_mean((prediction - clean).square(), mask).mean()}
         total = losses["m"]
+        if teacher is not None:
+            losses["distill_fraction"] = prediction.new_tensor(len(selected) / len(prediction))
+            losses["distill"] = prediction.new_zeros(())
+            if teacher_prediction is not None:
+                error = (prediction[selected] - teacher_prediction).square()
+                losses["distill"] = clip_mean(error, mask[selected]).mean()
+                total = total + distill_weight * losses["distill"]
         if root is not None:
             target = batch["root"]
             losses["root"] = clip_mean(F.smooth_l1_loss(
@@ -258,10 +310,8 @@ class LatentDiffusion(nn.Module):
             first, second = phase_text.to(text).unbind(1)
             condition = torch.cat((condition, self.text_projection(first), self.text_projection(second)))
             copies = 3
-            # Crossfade over three token widths, centered at half the requested duration.
             frames = interval_frames(lengths, tokens, self.compression)
-            middle = frames.cumsum(1) - frames / 2
-            weight = (.5 + (middle - lengths[:, None] / 2) / (3 * self.compression)).clamp(0, 1)
+            transitions = phase_transitions(frames, lengths[:, None] / 2, self.compression)
         horizons = lengths.repeat(copies) if copies > 1 else lengths
         # Include the terminal step to alpha=1, including for a one-step sample.
         times = torch.linspace(len(self.alpha_bar) - 1, -1, steps + 1, dtype=torch.float64).round().long().tolist()
@@ -272,8 +322,7 @@ class LatentDiffusion(nn.Module):
             clean, root = self(inputs, k, condition, horizons, disable_plan=disable_plan,
                                local_condition=local_condition)
             if phase_text is not None:
-                full, first, second = clean.chunk(3)
-                clean = torch.lerp(full, torch.lerp(first, second, weight[..., None]), .75)
+                clean = mix_predictions(clean, transitions)
                 # Only the full-prompt head is logged. It does not predict execution of the mixture.
                 root = root_cond = root[:len(text)] if root is not None else None
             elif guided:

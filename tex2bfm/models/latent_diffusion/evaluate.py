@@ -26,6 +26,7 @@ from tex2bfm.physics.rollout import RolloutEvaluator
 from tex2bfm.text.online import OnlineTextEncoder
 from .adapter import load_adapter
 from .inference import generate, load_model
+from .model import MIX_BLEND_TOKENS, MIX_LOCAL_WEIGHT
 
 
 def temporal_suite(probes):
@@ -291,7 +292,8 @@ def run(args):
             "reference_record_ids": [desc["task_name"] for desc, _ in clips], "sample_seeds": args.sample_seeds,
             "cfg": args.cfg, "inference_steps": args.inference_steps, "env_seed": args.env_seed,
             "prompt_steps": args.prompt_steps, "probes": args.probes, "disable_plan": args.disable_plan,
-            **({"temporal": {"local_prompts": args.phases, "local_weight": .75, "blend_tokens": 3,
+            **({"temporal": {"local_prompts": args.phases, "local_weight": MIX_LOCAL_WEIGHT,
+                             "blend_tokens": MIX_BLEND_TOKENS,
                              "logged_plan": "full_prompt_head",
                              **({"explicit_phases": True} if args.temporal_phases else {})}}
                if args.phases and not args.learned_phases else {}),

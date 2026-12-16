@@ -22,7 +22,7 @@ from tex2bfm.text.online import LLM2VEC_ADAPTER, LLM2VEC_BASE, OnlineTextEncoder
 from .data import codec_hashes, humenv_schema, load_codec, make_collator, open_datasets
 from .dataset_v2 import open_dataset_v2
 from .model import (
-    CHECKPOINT_FORMAT, DenoiserConfig, LatentDiffusion, integrate_root,
+    CHECKPOINT_FORMAT, MIX_BLEND_TOKENS, MIX_LOCAL_WEIGHT, DenoiserConfig, LatentDiffusion, integrate_root,
     interval_frames, local_root, window_displacements,
 )
 from .phases import phase_batch, phase_captions
@@ -155,6 +155,8 @@ def run(args, model_config, training):
             raise ValueError("Warm-start model configuration must match the checkpoint")
         model_config = DenoiserConfig(**parent["model_config"])
         phase_mode = phase_mode or parent.get("phase_mode")
+    if args.distill_weight and (model_config.variant != "B" or model_config.phase_conditioning):
+        raise ValueError("Temporal distillation requires an original B checkpoint without learned phases")
     if phase_mode:
         model_config = replace(model_config, phase_conditioning=True)
     if model_config.phase_conditioning and not phase_mode:
@@ -167,6 +169,8 @@ def run(args, model_config, training):
     phases = phase_captions(args.cache_manifest, train, val) if phase_mode else {}
     if phase_mode and not any(record.phases for record in train.records):
         raise ValueError("Phase training needs annotated training clips in the Bones manifest")
+    if args.distill_weight and not any(len(record.phases) >= 2 for record in train.records):
+        raise ValueError("Temporal distillation needs multi-phase clips in the training split")
     output = args.output_root
     text_sources = parent["text"]["encoder"] if parent else {}
     encoder = OnlineTextEncoder(
@@ -231,6 +235,14 @@ def run(args, model_config, training):
         else:
             model.load_state_dict(parent["model_state"], strict=True)
         stats_records = parent["stats_record_ids"]
+    teacher = None
+    if args.distill_weight:
+        teacher = LatentDiffusion(DenoiserConfig(**parent["model_config"]), model.latent_dim,
+                                  model.text_dim, model.compression)
+        teacher.load_state_dict(parent["model_state"], strict=True)
+        teacher.to(device).eval().requires_grad_(False)
+        print(f"Frozen temporal teacher from B step {parent['step']}, distillation weight {args.distill_weight}",
+              flush=True)
     scales = parent.get("command_scales") if parent and use_commands else None
     if scales is not None:
         codec.z_std.copy_(torch.tensor(scales["z"], device=device))
@@ -243,7 +255,12 @@ def run(args, model_config, training):
             stats_records = [train.records[i].record_id for i in stats_indices]
     train.close()
     ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(training["ema_decay"])).eval()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=training["learning_rate"], weight_decay=training["weight_decay"])
+    parameters = model.parameters()
+    if args.phase_learning_rate is not None:
+        projections = [model.phase_root.weight, model.phase_motion.weight]
+        backbone = [p for p in model.parameters() if all(p is not weight for weight in projections)]
+        parameters = [{"params": backbone}, {"params": projections, "lr": args.phase_learning_rate}]
+    optimizer = torch.optim.AdamW(parameters, lr=training["learning_rate"], weight_decay=training["weight_decay"])
     schedule = make_schedule(optimizer, training)
 
     blends = np.array([bool(record.phases) for record in train.records])
@@ -296,6 +313,12 @@ def run(args, model_config, training):
         provenance["command_scales"] = {"z": codec.z_std.tolist(), "delta_z": codec.delta_std.tolist()}
     if phase_mode:
         provenance["phase_mode"] = phase_mode
+    if args.phase_learning_rate is not None:
+        provenance["phase_learning_rate"] = args.phase_learning_rate
+    if teacher is not None:
+        provenance["distillation"] = dict(teacher="warm_start", weight=args.distill_weight,
+                                          local_weight=MIX_LOCAL_WEIGHT, blend_tokens=MIX_BLEND_TOKENS,
+                                          boundaries="manifest")
     if reference_metadata is not None:
         provenance["reference_loss"] = reference_metadata
         provenance["best_metric"] = "loss"
@@ -332,19 +355,29 @@ def run(args, model_config, training):
         decoded = partial(decoded_loss, reference_weight=reference_weight) if decoded_loss is not None else None
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
             return active_model.loss(batch, cfg_dropout=cfg_dropout, generator=random, command_loss=command_loss,
-                                     decoded_loss=decoded)
+                                     decoded_loss=decoded, teacher=teacher, distill_weight=args.distill_weight)
 
     @torch.no_grad()
     def validate(loader):
         random = torch.Generator(device=device).manual_seed(args.val_seed)
         totals, count = {}, 0
+        distill_sum = 0.
         for raw in loader:
             loss, terms = batch_loss(ema.module, raw, random, 0, args.reference_loss_weight)
             size = len(raw["lengths"])
+            if teacher is not None:
+                # Normalize the validation term over annotated clips across the whole split.
+                distill = terms.pop("distill")
+                distill_sum += float(distill * terms["distill_fraction"]) * size
+                loss = loss - args.distill_weight * distill
             for name, value in {"loss": loss, **terms}.items():
                 totals[name] = totals.get(name, 0.) + float(value) * size
             count += size
-        return {name: value / count for name, value in totals.items()}
+        metrics = {name: value / count for name, value in totals.items()}
+        if teacher is not None:
+            metrics["distill"] = distill_sum / max(1, round(totals["distill_fraction"]))
+            metrics["loss"] += args.distill_weight * metrics["distill"]
+        return metrics
 
     print(f"Variant {model_config.variant}, {len(train):,} train clips, "
           f"{len(val_indices):,} validation clips, effective batch {batch_size * args.accumulate}")
@@ -381,6 +414,8 @@ def run(args, model_config, training):
         for step in progress:
             optimizer.zero_grad(set_to_none=True)
             lr = optimizer.param_groups[0]["lr"]
+            if args.phase_learning_rate is not None:
+                phase_lr = optimizer.param_groups[1]["lr"]
             totals = {}
             ramp = min(1., max(0, step - args.reference_warmup_steps) / max(1, args.reference_ramp_steps))
             reference_weight = args.reference_loss_weight * ramp
@@ -396,6 +431,8 @@ def run(args, model_config, training):
             if step == 1 or step % 50 == 0 or step == steps:
                 metrics = {name: float(value) for name, value in totals.items()}
                 row = dict(step=step, type="train", lr=lr, grad_norm=float(grad_norm), **metrics)
+                if args.phase_learning_rate is not None:
+                    row["phase_lr"] = phase_lr
                 if decoded_loss is not None:
                     row["reference_weight"] = reference_weight
                 log.write(json.dumps(row, allow_nan=False) + "\n")
@@ -425,6 +462,9 @@ def parse_args(argv=None):
     parser.add_argument("--init-checkpoint", type=Path, help="Fine-tune a saved generator with a fresh optimizer")
     parser.add_argument("--phase-mode", choices=("local", "global"),
                         help="Condition each annotated interval on its own text or the full caption as a control")
+    parser.add_argument("--phase-learning-rate", type=float, help="Peak LR for the two phase projections")
+    parser.add_argument("--distill-weight", type=float, default=0.,
+                        help="Match the frozen initial B's temporal mix on annotated clips")
     parser.add_argument("--best-only", action="store_true", help="Save best.pt without numbered validation checkpoints")
     parser.add_argument("--reference-model", type=Path, help="Train with command and execution losses through a frozen z-to-R model")
     parser.add_argument("--reference-loss-weight", type=float, default=.1)
@@ -487,6 +527,13 @@ def parse_args(argv=None):
         parser.error(str(error))
     if args.num_workers < 0 or min(args.accumulate, args.text_batch_size, args.fb_batch_size) < 1:
         parser.error("Use nonnegative workers and positive accumulation and encoder batch sizes")
+    if not math.isfinite(args.distill_weight) or args.distill_weight < 0:
+        parser.error("--distill-weight must be finite and nonnegative")
+    if args.distill_weight and (not args.init_checkpoint or args.phase_mode != "local"):
+        parser.error("Distillation requires --init-checkpoint and --phase-mode local")
+    if args.phase_learning_rate is not None and (not args.phase_mode or not math.isfinite(args.phase_learning_rate)
+                                                 or args.phase_learning_rate <= 0):
+        parser.error("--phase-learning-rate requires --phase-mode and a positive finite rate")
     if args.reference_model is not None:
         if not (math.isfinite(args.reference_loss_weight) and args.reference_loss_weight > 0
                 and math.isfinite(args.reference_yaw_weight) and args.reference_yaw_weight >= 0):

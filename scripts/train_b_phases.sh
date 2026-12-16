@@ -5,17 +5,23 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 stage=${1:-train}
 device=${BONES_DEVICE:-cuda:3}
 python_bin=${BONES_PYTHON:-python}
-output=${BONES_RUN_DIR:-runs/b_phase_pilot}
 base=${BONES_CHECKPOINT:-runs/latent_diffusion_b/best.pt}
 vae=${BONES_VAE_DIR:-runs/vae_bones_m1}
 manifest=${BONES_MANIFEST:-/home/jovyan/Metamotivo/updated/TextMetamotivo/data/textmetamotivo_streaming_cache/cache/cache_manifest_w05_phases_official_v2.jsonl}
 fb=${BONES_FB_SOURCE:-/home/jovyan/Metamotivo/metamotivo-M-1}
-steps=${BONES_PHASE_STEPS:-3000}
-
 case "$stage" in
-  train|global|local|evaluate) ;;
-  --help) echo "Usage: BONES_DEVICE=cuda:3 bash scripts/train_b_phases.sh [train|global|local|evaluate]"; exit 0 ;;
-  *) echo "Expected train, global, local or evaluate" >&2; exit 2 ;;
+  train|global|local|evaluate)
+    output=${BONES_RUN_DIR:-runs/b_phase_pilot}
+    steps=${BONES_PHASE_STEPS:-3000}
+    modes=(global local)
+    ;;
+  distill|evaluate-distill)
+    output=${BONES_RUN_DIR:-runs/b_phase_distill}
+    steps=${BONES_PHASE_STEPS:-5000}
+    modes=(student)
+    ;;
+  --help) echo "Usage: BONES_DEVICE=cuda:3 bash scripts/train_b_phases.sh [train|global|local|evaluate|distill|evaluate-distill]"; exit 0 ;;
+  *) echo "Unknown stage. Run bash scripts/train_b_phases.sh --help" >&2; exit 2 ;;
 esac
 
 codec=(--fb-source "$fb" --vae-checkpoint "$vae/best.pt" --vae-config "$vae/vae_model_config.json"
@@ -28,18 +34,21 @@ if [[ -n ${BONES_LLM2VEC_ADAPTER:-} ]]; then
   text+=(--llm2vec-adapter "$BONES_LLM2VEC_ADAPTER")
 fi
 
-if [[ "$stage" != evaluate ]]; then
+if [[ "$stage" != evaluate && "$stage" != evaluate-distill ]]; then
   cache=()
   if [[ -n ${BONES_TEXT_CACHE:-} ]]; then
     cache=(--text-cache "$BONES_TEXT_CACHE")
   elif [[ -r runs/bones_llm2vec.safetensors ]]; then
     cache=(--text-cache runs/bones_llm2vec.safetensors)
   fi
-  modes=(global local)
-  if [[ "$stage" != train ]]; then modes=("$stage"); fi
+  if [[ "$stage" == global || "$stage" == local ]]; then modes=("$stage"); fi
   for mode in "${modes[@]}"; do
+    phase_args=(--phase-mode "$mode")
+    if [[ "$mode" == student ]]; then
+      phase_args=(--phase-mode local --phase-learning-rate 1e-4 --distill-weight 0.5)
+    fi
     "$python_bin" -m tex2bfm.models.latent_diffusion.train \
-      --init-checkpoint "$base" --cache-manifest "$manifest" --phase-mode "$mode" \
+      --init-checkpoint "$base" --cache-manifest "$manifest" "${phase_args[@]}" \
       "${codec[@]}" "${text[@]}" "${cache[@]}" --num-workers "${BONES_NUM_WORKERS:-4}" \
       --learning-rate 1e-5 --amp-dtype bfloat16 --batch-size 8 --accumulate 4 \
       --steps "$steps" --val-every 1000 --output-root "$output/$mode"
@@ -54,17 +63,19 @@ phase_file=scripts/b_temporal_transfer_phases.json
 common=(--free-only --prompts scripts/b_temporal_transfer_prompts.json --prompts scripts/b_phase_pilot_prompts.json
         --sample-seeds 81451 81452 81453 81454 81455 81456 --cfg 1 --prompt-steps 120 --inference-steps 50
         --video "${codec[@]}" "${text[@]}")
-for path in "$base" "$output/global/$checkpoint" "$output/local/$checkpoint"; do
+checkpoints=("$base")
+for mode in "${modes[@]}"; do checkpoints+=("$output/$mode/$checkpoint"); done
+for path in "${checkpoints[@]}"; do
   if [[ ! -r "$path" ]]; then echo "Missing checkpoint: $path" >&2; exit 1; fi
 done
 "$python_bin" -m tex2bfm.models.latent_diffusion.evaluate "${common[@]}" \
   --checkpoint "$base" --temporal-phases "$phase_file" --output-root "$eval_dir/base"
-for mode in global local; do
+for mode in "${modes[@]}"; do
   "$python_bin" -m tex2bfm.models.latent_diffusion.evaluate "${common[@]}" \
     --checkpoint "$output/$mode/$checkpoint" --learned-phases "$phase_file" --output-root "$eval_dir/$mode"
 done
 
-"$python_bin" - "$eval_dir" <<'PY'
+"$python_bin" - "$eval_dir" "${modes[@]}" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -75,7 +86,7 @@ root = Path(sys.argv[1])
 _, base = read_run(root / "base")
 exports = {"base": [r for r in base if not r["probe"].startswith("mix_")],
            "masked": [r for r in base if r["probe"].startswith("mix_") or len(r["expected_events"]) == 1]}
-for mode in ("global", "local"):
+for mode in sys.argv[2:]:
     _, exports[mode] = read_run(root / mode)
 comparison = {}
 for mode, rows in exports.items():
