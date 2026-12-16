@@ -1,0 +1,25 @@
+{
+  "model": {
+    "width": 512,
+    "heads": 8,
+    "root_layers": 4,
+    "motion_layers": 8,
+    "ff_dim": 2048,
+    "max_steps": 256,
+    "fps": 30,
+    "variant": "B"
+  },
+  "training": {
+    "steps": 20000,
+    "batch_size": 32,
+    "learning_rate": 0.0001,
+    "warmup_steps": 1000,
+    "min_lr_ratio": 0.15,
+    "weight_decay": 0.0002,
+    "ema_decay": 0.999,
+    "cfg_dropout": 0.1,
+    "stats_clips": 2048,
+    "val_every": 5000,
+    "val_clips": 256
+  }
+}
