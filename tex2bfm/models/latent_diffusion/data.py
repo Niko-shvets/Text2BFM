@@ -15,8 +15,8 @@ from tex2bfm.evaluation.compare import signed_heading
 from .model import clip_mean
 
 
-def open_datasets(manifest, max_steps):
-    train, val, physical = open_generator_datasets(manifest, max_steps + 1, include_text_features=False)
+def open_datasets(manifest, max_steps, *, include_text_features=False):
+    train, val, physical = open_generator_datasets(manifest, max_steps + 1, include_text_features=include_text_features)
     for dataset in (train, val):
         dataset.records = [record for record in dataset.records if 1 <= record.z_length <= max_steps]
         if not len(dataset):
@@ -50,7 +50,10 @@ def collate_clips(samples, *, max_steps, compression, fps, root_start, nq, refer
         if (len(sample["observation"]) != length or qpos.shape != (length, nq)
                 or not np.isfinite(qpos).all()):
             raise ValueError(f"{sample['record_id']}: expected {length} aligned finite HumEnv states")
-    batch = collate_online(samples, max_steps, compression, include_text_features=False)
+    cached_text = "ctxt_qwen" in samples[0]
+    batch = collate_online(samples, max_steps, compression, include_text_features=cached_text)
+    if cached_text:
+        batch["text"] = [sample["text"] for sample in samples]
     batch["record_ids"] = [sample["record_id"] for sample in samples]
     batch["dataset_v2"] = [sample.get("dataset_v2", False) for sample in samples]
     batch["lengths"] = batch["mask"].sum(dim=1)

@@ -1,0 +1,8 @@
+{
+  "duration": 8,
+  "phases": [
+    {"text": "A person dances energetically.", "start": 0, "end": 4},
+    {"text": "A person walks backward.", "start": 4, "end": 6},
+    {"text": "A person sits down.", "start": 6, "end": 8}
+  ]
+}

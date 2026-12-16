@@ -93,13 +93,16 @@ class DenoiserBlock(nn.Module):
         self.norm_attn = nn.LayerNorm(width, elementwise_affine=False)
         self.norm_ff = nn.LayerNorm(width, elementwise_affine=False)
         self.attn = nn.MultiheadAttention(width, heads, batch_first=True)
+        self.cross_attention = None
         self.ff = nn.Sequential(nn.Linear(width, ff_dim), nn.GELU(), nn.Linear(ff_dim, width))
         self.modulation = nn.Sequential(nn.SiLU(), nn.Linear(width, 4 * width))
 
-    def forward(self, x, condition, mask):
+    def forward(self, x, condition, mask, context=None):
         shift_attn, scale_attn, shift_ff, scale_ff = self.modulation(condition[:, None]).chunk(4, dim=-1)
         query = self.norm_attn(x) * (1 + scale_attn) + shift_attn
         x = x + self.attn(query, query, query, key_padding_mask=~mask, need_weights=False)[0]
+        if self.cross_attention is not None:
+            x = x + self.cross_attention(x, context)
         return x + self.ff(self.norm_ff(x) * (1 + scale_ff) + shift_ff)
 
 
@@ -111,7 +114,9 @@ class DiffusionSample:
     root_unconditional: torch.Tensor | None
 
 
-class LatentDiffusion(nn.Module):
+class LatentMotionBackbone(nn.Module):
+    """Text-conditioned transformer shared by the clean-latent and flow predictors."""
+
     def __init__(self, config, latent_dim, text_dim, compression):
         super().__init__()
         self.config = config
@@ -148,10 +153,6 @@ class LatentDiffusion(nn.Module):
         self.register_buffer("short_std", torch.ones(3))
         self.register_buffer("whole_std", torch.ones(3))
 
-        t = torch.linspace(0, 1, config.diffusion_steps + 1, dtype=torch.float64)
-        curve = ((t + .008) / 1.008 * math.pi / 2).cos().square()
-        beta = (1 - curve[1:] / curve[:-1]).clamp(max=.999)
-        self.register_buffer("alpha_bar", (1 - beta).cumprod(0).float())
         self.register_buffer("time_frequencies", torch.exp(
             -math.log(10000) * torch.arange(width // 2, dtype=torch.float32) / (width // 2)
         ), persistent=False)
@@ -169,7 +170,7 @@ class LatentDiffusion(nn.Module):
         text = self.text_projection(vectors)
         return torch.cat((weights.to(text.dtype) @ text, progress.to(text.dtype)), dim=-1)
 
-    def forward(self, noisy, step, condition, lengths, *, disable_plan=False, local_condition=None):
+    def forward(self, noisy, step, condition, lengths, *, disable_plan=False, local_condition=None, context=None):
         frames = interval_frames(lengths, noisy.shape[1], self.compression)
         mask = frames > 0
         starts = torch.arange(noisy.shape[1], device=noisy.device) * self.compression
@@ -184,7 +185,7 @@ class LatentDiffusion(nn.Module):
         if local_condition is not None:
             h = h + self.phase_root(local_condition)
         for block in self.root_blocks:
-            h = block(h, condition, mask)
+            h = block(h, condition, mask, context)
         root = None
         if self.root_head is not None:
             root = (self.root_head(h).float() * self.root_std + self.root_mean).masked_fill(~mask[..., None], 0)
@@ -195,8 +196,29 @@ class LatentDiffusion(nn.Module):
         if local_condition is not None:
             h = h + self.phase_motion(local_condition)
         for block in self.motion_blocks:
-            h = block(h, condition, mask)
+            h = block(h, condition, mask, context)
         return self.output(h).float().masked_fill(~mask[..., None], 0), root
+
+    def root_losses(self, root, target, frames, mask):
+        normalized = (root - target) / self.root_std
+        root_loss = clip_mean(F.smooth_l1_loss(normalized, torch.zeros_like(root), reduction="none"), mask).mean()
+        error_path = integrate_root(root - target, frames / self.config.fps)
+        short, short_mask, whole = window_displacements(error_path, mask, self.window)
+        window_error = F.smooth_l1_loss(short / self.short_std, torch.zeros_like(short), reduction="none")
+        whole_error = F.smooth_l1_loss(whole / self.whole_std, torch.zeros_like(whole), reduction="none")
+        has_short = short_mask.any(dim=1)
+        xy = (clip_mean(window_error[..., :2], short_mask) + whole_error[:, :2].mean(1)) / (1 + has_short)
+        yaw = (clip_mean(window_error[..., 2:], short_mask) + whole_error[:, 2]) / (1 + has_short)
+        return dict(root=root_loss, xy=xy.mean(), yaw=yaw.mean())
+
+
+class LatentDiffusion(LatentMotionBackbone):
+    def __init__(self, config, latent_dim, text_dim, compression):
+        super().__init__(config, latent_dim, text_dim, compression)
+        t = torch.linspace(0, 1, config.diffusion_steps + 1, dtype=torch.float64)
+        curve = ((t + .008) / 1.008 * math.pi / 2).cos().square()
+        beta = (1 - curve[1:] / curve[:-1]).clamp(max=.999)
+        self.register_buffer("alpha_bar", (1 - beta).cumprod(0).float())
 
     @torch.no_grad()
     def mixed_target(self, noisy, step, lengths, text, vectors, spans):
@@ -249,19 +271,7 @@ class LatentDiffusion(nn.Module):
                 losses["distill"] = clip_mean(error, mask[selected]).mean()
                 total = total + distill_weight * losses["distill"]
         if root is not None:
-            target = batch["root"]
-            losses["root"] = clip_mean(F.smooth_l1_loss(
-                (root - target) / self.root_std, torch.zeros_like(root), reduction="none"
-            ), mask).mean()
-            dt = frames / self.config.fps
-            error_path = integrate_root(root - target, dt)
-            short, short_mask, whole = window_displacements(error_path, mask, self.window)
-            window_error = F.smooth_l1_loss(short / self.short_std, torch.zeros_like(short), reduction="none")
-            whole_error = F.smooth_l1_loss(whole / self.whole_std, torch.zeros_like(whole), reduction="none")
-            has_short = short_mask.any(dim=1)
-            xy = (clip_mean(window_error[..., :2], short_mask) + whole_error[:, :2].mean(1)) / (1 + has_short)
-            yaw = (clip_mean(window_error[..., 2:], short_mask) + whole_error[:, 2]) / (1 + has_short)
-            losses.update(xy=xy.mean(), yaw=yaw.mean())
+            losses.update(self.root_losses(root, batch["root"], frames, mask))
             total = total + .25 * losses["root"] + .10 * (losses["xy"] + losses["yaw"])
         if decoded_loss is not None:
             extra, terms = decoded_loss(prediction * self.latent_std + self.latent_mean, batch, alpha)
@@ -277,8 +287,8 @@ class LatentDiffusion(nn.Module):
 
     @torch.no_grad()
     def sample(self, text, lengths, *, steps=50, guidance=1., generator=None, disable_plan=False,
-               phase_text=None, phase_vectors=None):
-        """Deterministic DDIM after drawing the initial noise. All plans are in physical units."""
+               phase_text=None, phase_vectors=None, phase_boundaries=None):
+        """DDIM with optional Mix boundaries [batch, phases - 1] in transition frames."""
         if (lengths.ndim != 1 or len(lengths) != len(text) or not len(lengths)
                 or lengths.is_floating_point() or not ((lengths >= 1) & (lengths <= self.config.max_steps)).all()):
             raise ValueError(f"Expected one integer horizon per text in [1, {self.config.max_steps}]")
@@ -290,6 +300,8 @@ class LatentDiffusion(nn.Module):
         noisy = torch.randn((len(text), tokens, self.latent_dim), device=text.device, generator=generator)
         condition = self.text_projection(text)
         guided = guidance > 1
+        if phase_boundaries is not None and phase_text is None:
+            raise ValueError("Temporal boundaries require phase_text")
         local_condition = None
         if phase_vectors is not None:
             if (not self.config.phase_conditioning or phase_text is not None
@@ -305,13 +317,25 @@ class LatentDiffusion(nn.Module):
             condition = torch.cat((self.null_text.expand_as(condition), condition))
             copies = 2
         if phase_text is not None:
-            if guided or phase_text.shape != (len(text), 2, self.text_dim):
-                raise ValueError("Temporal DDIM requires CFG 1 and two phase vectors per caption")
-            first, second = phase_text.to(text).unbind(1)
-            condition = torch.cat((condition, self.text_projection(first), self.text_projection(second)))
-            copies = 3
+            if (guided or phase_text.ndim != 3 or phase_text.shape[0] != len(text)
+                    or phase_text.shape[1] < 2 or phase_text.shape[2] != self.text_dim):
+                raise ValueError("Temporal DDIM requires CFG 1 and at least two phase vectors per caption")
+            count = phase_text.shape[1]
+            if phase_boundaries is None:
+                fractions = torch.arange(1, count, device=text.device) / count
+                phase_boundaries = lengths[:, None] * fractions
+            else:
+                phase_boundaries = phase_boundaries.to(text)
+                if (phase_boundaries.shape != (len(text), count - 1)
+                        or not (phase_boundaries > 0).all()
+                        or not (phase_boundaries < lengths[:, None]).all()
+                        or not (phase_boundaries.diff(dim=1) > 0).all()):
+                    raise ValueError("Expected strictly increasing phase boundaries inside each motion")
+            local = [self.text_projection(phase) for phase in phase_text.to(text).unbind(1)]
+            condition = torch.cat([condition, *local])
+            copies = count + 1
             frames = interval_frames(lengths, tokens, self.compression)
-            transitions = phase_transitions(frames, lengths[:, None] / 2, self.compression)
+            transitions = phase_transitions(frames, phase_boundaries, self.compression)
         horizons = lengths.repeat(copies) if copies > 1 else lengths
         # Include the terminal step to alpha=1, including for a one-step sample.
         times = torch.linspace(len(self.alpha_bar) - 1, -1, steps + 1, dtype=torch.float64).round().long().tolist()

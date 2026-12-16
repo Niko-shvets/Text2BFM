@@ -20,7 +20,6 @@ from tex2bfm.data.shards import GroupLengthBatchSampler, MixedBatchSampler
 from tex2bfm.physics.reference.normalization import RunningReferenceStats
 from tex2bfm.text.online import LLM2VEC_ADAPTER, LLM2VEC_BASE, OnlineTextEncoder
 from .data import codec_hashes, humenv_schema, load_codec, make_collator, open_datasets
-from .dataset_v2 import open_dataset_v2
 from .model import (
     CHECKPOINT_FORMAT, MIX_BLEND_TOKENS, MIX_LOCAL_WEIGHT, DenoiserConfig, LatentDiffusion, integrate_root,
     interval_frames, local_root, window_displacements,
@@ -196,6 +195,8 @@ def run(args, model_config, training):
 
     v2_train = v2_val = v2_vectors = None
     if args.v2_dataset is not None:
+        from .dataset_v2 import open_dataset_v2
+
         v2_train, v2_val, v2_skipped = open_dataset_v2(
             args.v2_dataset, model_config.max_steps, schema, val_ratio=args.v2_val_ratio,
             split_seed=args.v2_split_seed,
