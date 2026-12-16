@@ -167,10 +167,10 @@ def humenv_schema(env, fps):
 def validate_vae_paths(space, vae_checkpoint, vae_config):
     if space == "z":
         if vae_checkpoint is not None or vae_config is not None:
-            raise ValueError("Omit --vae-checkpoint and --vae-config for diffusion in z")
+            raise ValueError("Omit --vae-checkpoint and --vae-config for --space z")
     elif space == "m":
         if vae_checkpoint is None or vae_config is None:
-            raise ValueError("Diffusion in m requires --vae-checkpoint and --vae-config")
+            raise ValueError("Motion space m requires --vae-checkpoint and --vae-config")
     else:
         raise ValueError(f"Unknown motion space {space!r}; expected 'm' or 'z'")
 

@@ -1,4 +1,4 @@
-"""Train text-conditioned flow matching in the VAE latent space on Bones clips."""
+"""Train text-conditioned flow matching in VAE latents or FB commands on Bones clips."""
 
 import argparse
 from contextlib import closing
@@ -16,7 +16,9 @@ from tqdm.auto import tqdm
 
 from tex2bfm.artifacts import file_sha256
 from tex2bfm.data.shards import GroupLengthBatchSampler
-from tex2bfm.models.latent_diffusion.data import codec_hashes, humenv_schema, load_codec, make_collator, open_datasets
+from tex2bfm.models.latent_diffusion.data import (
+    codec_hashes, humenv_schema, load_codec, make_collator, open_datasets, validate_vae_paths,
+)
 from tex2bfm.models.latent_diffusion.text import load_or_encode
 from tex2bfm.models.latent_diffusion.train import fit_normalization, make_schedule, save_checkpoint
 from tex2bfm.text.online import LLM2VEC_ADAPTER, LLM2VEC_BASE, OnlineTextEncoder
@@ -28,7 +30,7 @@ def run(args, model_config, training, *, trainer=None, include_text_features=Fal
 
     started = time.monotonic()
     device = torch.device(args.device)
-    hashes = codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config)
+    hashes = codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config, space=args.space)
     with closing(HumEnv(state_init="Default", render_mode=None)) as env:
         schema = humenv_schema(env, model_config.fps)
     train, val = open_datasets(args.cache_manifest, model_config.max_steps, include_text_features=include_text_features)
@@ -50,7 +52,8 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
     vectors = load_or_encode(text_cache, captions, encoder, args.text_batch_size)
     del encoder
 
-    codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device, args.fb_batch_size)
+    codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device, args.fb_batch_size,
+                       space=args.space)
     collator = make_collator(codec, model_config, schema)
     steps, batch_size = training["steps"], training["batch_size"]
     rng = np.random.default_rng(args.seed)
@@ -58,7 +61,7 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
     val_indices = sorted(rng.choice(len(val), min(len(val), training["val_clips"]), replace=False))
 
     torch.manual_seed(args.seed)
-    model = model_class(model_config, codec.vae.latent_dim, OnlineTextEncoder.global_dim, codec.compression).to(device)
+    model = model_class(model_config, codec.latent_dim, OnlineTextEncoder.global_dim, codec.compression).to(device)
     use_commands = model_config.variant == "D"
     stats_loader = DataLoader(Subset(train, stats_indices), batch_size=batch_size, collate_fn=collator)
     fit_normalization(stats_loader, model, codec, schema, fit_commands=use_commands)
@@ -81,7 +84,7 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
     val_loader = DataLoader(Subset(val, val_indices), batch_size=batch_size, collate_fn=collator)
     provenance = {
         **(metadata or {}),
-        "format": checkpoint_format, "model_config": asdict(model_config), "training": training,
+        "format": checkpoint_format, "space": args.space, "model_config": asdict(model_config), "training": training,
         "latent_dim": model.latent_dim, "text_dim": model.text_dim, "compression": codec.compression,
         "seed": args.seed, "val_seed": args.val_seed, "accumulate": args.accumulate, "amp_dtype": args.amp_dtype,
         "manifest": str(args.cache_manifest.resolve()), "manifest_sha256": file_sha256(args.cache_manifest),
@@ -115,7 +118,7 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
                 totals[name] = totals.get(name, 0.) + float(value) * len(raw["lengths"])
         return {name: value / len(val_indices) for name, value in totals.items()}
 
-    print(f"Latent flow {model_config.variant}, {len(train):,} train clips, "
+    print(f"Flow matching {model_config.variant} in {args.space}, {len(train):,} train clips, "
           f"{len(val_indices):,} validation clips, effective batch {batch_size * args.accumulate}")
     output.mkdir(parents=True, exist_ok=True)
     with (output / "metrics.jsonl").open("x", encoding="utf-8") as log:
@@ -158,8 +161,11 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
 
 def training_parser(description):
     parser = argparse.ArgumentParser(description=description)
-    for name in ("cache-manifest", "fb-source", "vae-checkpoint", "vae-config", "output-root"):
+    for name in ("cache-manifest", "fb-source", "output-root"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--space", choices=("m", "z"), default="m", help="Train in VAE latents (m) or FB commands (z)")
+    parser.add_argument("--vae-checkpoint", type=Path)
+    parser.add_argument("--vae-config", type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--variant", choices=("A", "B", "C", "D"))
     parser.add_argument("--learning-rate", type=float)
@@ -186,6 +192,7 @@ def parse_training_args(parser, argv, config_path, config_class):
         parser.add_argument("--" + key.replace("_", "-"), type=int)
     args = parser.parse_args(argv)
     try:
+        validate_vae_paths(args.space, args.vae_checkpoint, args.vae_config)
         defaults = json.loads(config_path.read_text())
         overrides = json.loads(args.config.read_text()) if args.config else {}
         if not isinstance(overrides, dict) or set(overrides) - defaults.keys():

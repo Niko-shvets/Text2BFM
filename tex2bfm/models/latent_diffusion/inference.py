@@ -70,8 +70,8 @@ def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_o
     parser = argparse.ArgumentParser(description=description)
     for name in ("checkpoint", "fb-source", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--vae-checkpoint", type=Path, required=not diffusion_options)
-    parser.add_argument("--vae-config", type=Path, required=not diffusion_options)
+    parser.add_argument("--vae-checkpoint", type=Path, help="Required for checkpoints trained in m")
+    parser.add_argument("--vae-config", type=Path, help="Required for checkpoints trained in m")
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--horizon", type=int, help="Motion transitions (default 120 or the supplied plan duration)")
     parser.add_argument("--inference-steps", type=int, default=50)
