@@ -1,4 +1,4 @@
-"""Train text-conditioned latent diffusion on a Bones shard manifest."""
+"""Train text-conditioned diffusion in VAE latents or FB commands on a Bones manifest."""
 
 import argparse
 from contextlib import closing
@@ -19,7 +19,7 @@ from tex2bfm.artifacts import file_sha256
 from tex2bfm.data.shards import GroupLengthBatchSampler, MixedBatchSampler
 from tex2bfm.physics.reference.normalization import RunningReferenceStats
 from tex2bfm.text.online import LLM2VEC_ADAPTER, LLM2VEC_BASE, OnlineTextEncoder
-from .data import codec_hashes, humenv_schema, load_codec, make_collator, open_datasets
+from .data import codec_hashes, humenv_schema, load_codec, make_collator, open_datasets, validate_vae_paths
 from .model import (
     CHECKPOINT_FORMAT, MIX_BLEND_TOKENS, MIX_LOCAL_WEIGHT, DenoiserConfig, LatentDiffusion, integrate_root,
     interval_frames, local_root, window_displacements,
@@ -92,8 +92,9 @@ def load_reference_model(path, fps, codec, hashes):
     reference = RolloutReferenceModel(schema, fps, **config)
     reference.load_state_dict(checkpoint.pop("model_state"), strict=True)
     metadata = dict(path=str(path.resolve()), sha256=file_sha256(path), epoch=checkpoint["epoch"],
-                    same_vae=(checkpoint.get("vae_sha256"), checkpoint.get("vae_config_sha256"))
-                    == (hashes["vae_weights"], hashes["vae_config"]),
+                    same_vae="vae_weights" in hashes
+                    and checkpoint.get("vae_sha256") == hashes["vae_weights"]
+                    and checkpoint.get("vae_config_sha256") == hashes["vae_config"],
                     penalize_incomplete=checkpoint["has_incomplete"])
     return reference.to(codec.device).eval().requires_grad_(False), ReferenceCollator(fps), metadata
 
@@ -142,11 +143,13 @@ def run(args, model_config, training):
     rng = np.random.default_rng(args.seed)
     parent = None
     phase_mode = args.phase_mode
-    hashes = codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config)
+    hashes = codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config, space=args.space)
     if args.init_checkpoint:
         parent = torch.load(args.init_checkpoint, map_location="cpu", weights_only=True)
+        if parent.get("space", "m") != args.space:
+            raise ValueError("Warm start requires a checkpoint trained in the same diffusion space")
         if parent.get("format") != CHECKPOINT_FORMAT or parent["codec_hashes"] != hashes:
-            raise ValueError("Warm start requires a compatible diffusion checkpoint and the same FB/VAE")
+            raise ValueError("Warm start requires a compatible diffusion checkpoint and matching codec files")
         requested = json.loads(args.config.read_text()).get("model", {}) if args.config else {}
         if args.variant:
             requested["variant"] = args.variant
@@ -207,7 +210,8 @@ def run(args, model_config, training):
         v2_vectors = load_or_encode(v2_cache, v2_captions, encoder, args.text_batch_size)
     # Release the language model before allocating the training model on the GPU.
     del encoder
-    codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device, args.fb_batch_size)
+    codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device, args.fb_batch_size,
+                       space=args.space)
     reference_model = reference_collator = reference_metadata = None
     if args.reference_model is not None:
         reference_model, reference_collator, reference_metadata = load_reference_model(
@@ -226,7 +230,7 @@ def run(args, model_config, training):
     loader_options = dict(batch_size=batch_size, collate_fn=collator)
     # Fit on the same recorded subset in A/B/C/D. The seed also fixes the common model weights.
     torch.manual_seed(args.seed)
-    model = LatentDiffusion(model_config, codec.vae.latent_dim, OnlineTextEncoder.global_dim, codec.compression).to(device)
+    model = LatentDiffusion(model_config, codec.latent_dim, OnlineTextEncoder.global_dim, codec.compression).to(device)
     use_commands = model_config.variant == "D" or reference_model is not None
     if parent:
         if model_config.phase_conditioning and not parent["model_config"].get("phase_conditioning"):
@@ -298,15 +302,17 @@ def run(args, model_config, training):
         indices = sorted(rng.choice(len(v2_val), min(len(v2_val), training["val_clips"]), replace=False))
         validation["v2"] = DataLoader(Subset(v2_val, indices), **loader_options)
 
+    denoising_metric = "z_denoise" if args.space == "z" else "m"
+    best_metric = "loss" if reference_model is not None else denoising_metric
     output.mkdir(parents=True, exist_ok=True)
     provenance = {
-        "format": CHECKPOINT_FORMAT,
+        "format": CHECKPOINT_FORMAT, "space": args.space,
         "model_config": asdict(model_config), "training": training,
         "latent_dim": model.latent_dim, "text_dim": model.text_dim, "compression": codec.compression,
         "seed": args.seed, "val_seed": args.val_seed, "accumulate": args.accumulate, "amp_dtype": args.amp_dtype,
         "manifest": str(args.cache_manifest.resolve()), "manifest_sha256": file_sha256(args.cache_manifest),
         "text_cache": str(text_cache.resolve()), "text": vectors.metadata,
-        "codec_hashes": hashes, "schema": schema.to_dict(),
+        "codec_hashes": hashes, "schema": schema.to_dict(), "best_metric": best_metric,
         "stats_record_ids": stats_records,
         "val_record_ids": [val.records[i].record_id for i in val_indices],
     }
@@ -322,7 +328,6 @@ def run(args, model_config, training):
                                           boundaries="manifest")
     if reference_metadata is not None:
         provenance["reference_loss"] = reference_metadata
-        provenance["best_metric"] = "loss"
     if parent:
         provenance["warm_start"] = {"checkpoint": str(args.init_checkpoint.resolve()), "step": parent["step"],
                                     "sha256": file_sha256(args.init_checkpoint)}
@@ -355,8 +360,11 @@ def run(args, model_config, training):
             batch.update(phase_batch(raw, phases, vectors, phase_mode, device))
         decoded = partial(decoded_loss, reference_weight=reference_weight) if decoded_loss is not None else None
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
-            return active_model.loss(batch, cfg_dropout=cfg_dropout, generator=random, command_loss=command_loss,
-                                     decoded_loss=decoded, teacher=teacher, distill_weight=args.distill_weight)
+            loss, terms = active_model.loss(batch, cfg_dropout=cfg_dropout, generator=random, command_loss=command_loss,
+                                            decoded_loss=decoded, teacher=teacher, distill_weight=args.distill_weight)
+        if args.space == "z":
+            terms[denoising_metric] = terms.pop("m")
+        return loss, terms
 
     @torch.no_grad()
     def validate(loader):
@@ -380,7 +388,7 @@ def run(args, model_config, training):
             metrics["loss"] += args.distill_weight * metrics["distill"]
         return metrics
 
-    print(f"Variant {model_config.variant}, {len(train):,} train clips, "
+    print(f"Variant {model_config.variant} in {args.space}, {len(train):,} train clips, "
           f"{len(val_indices):,} validation clips, effective batch {batch_size * args.accumulate}")
     with (output / "metrics.jsonl").open("x", encoding="utf-8") as log:
         (output / "run_config.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
@@ -402,10 +410,9 @@ def run(args, model_config, training):
                 payload["val_by_source"] = by_source
             if not args.best_only:
                 save_checkpoint(output / f"ckpt_step_{step:09d}.pt", payload)
-            metric = "loss" if decoded_loss is not None else "m"
             tqdm.write(f"Validation {step}: " + ", ".join(
-                f"{name} {metric}={result[metric]:.5f}" for name, result in by_source.items()))
-            return metrics[metric], payload
+                f"{name} {best_metric}={result[best_metric]:.5f}" for name, result in by_source.items()))
+            return metrics[best_metric], payload
 
         if args.init_checkpoint is not None:
             best, payload = validate_and_save(0)
@@ -457,8 +464,11 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     default_config = Path(__file__).with_name("config.json")
     parser.add_argument("--config", type=Path)
-    for name in ("cache-manifest", "fb-source", "vae-checkpoint", "vae-config", "output-root"):
+    for name in ("cache-manifest", "fb-source", "output-root"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--space", choices=("m", "z"), default="m", help="Train in VAE latents (m) or FB commands (z)")
+    parser.add_argument("--vae-checkpoint", type=Path)
+    parser.add_argument("--vae-config", type=Path)
     parser.add_argument("--variant", choices=("A", "B", "C", "D"))
     parser.add_argument("--init-checkpoint", type=Path, help="Fine-tune a saved generator with a fresh optimizer")
     parser.add_argument("--phase-mode", choices=("local", "global"),
@@ -497,6 +507,7 @@ def parse_args(argv=None):
         parser.add_argument("--" + key.replace("_", "-"), type=int)
     args = parser.parse_args(argv)
     try:
+        validate_vae_paths(args.space, args.vae_checkpoint, args.vae_config)
         defaults = json.loads(default_config.read_text())
         overrides = json.loads(args.config.read_text()) if args.config else {}
         if set(overrides) - defaults.keys():

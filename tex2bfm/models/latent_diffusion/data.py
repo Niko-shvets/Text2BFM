@@ -1,4 +1,4 @@
-"""Read whole clips, build pelvis targets, and bridge the frozen FB and VAE."""
+"""Read whole clips, build pelvis targets, and prepare FB commands or VAE latents."""
 
 from functools import partial
 import math
@@ -28,7 +28,7 @@ def open_datasets(manifest, max_steps, *, include_text_features=False):
 
 
 def root_targets(qpos, compression, fps, root_start):
-    """Average velocities and endpoint height per VAE interval, in HumEnv coordinates."""
+    """Average velocities and endpoint height per model token, in HumEnv coordinates."""
     root = qpos[:, root_start:root_start + 7]
     xyz, rotation = root[:, :3], root[:, 3:7]
     base = np.full(4, .5)
@@ -85,10 +85,16 @@ class MotionCodec:
         self.fb = fb
         self.vae = vae
         self.device = device
-        self.compression = vae_config.get("stride_t", 2) ** vae_config["down_t"]
-        if vae_config["input_width"] != fb.cfg.archi.z_dim:
-            raise ValueError("VAE input width differs from the FB command width")
-        self.z_std = torch.ones(fb.cfg.archi.z_dim, device=device)
+        z_dim = fb.cfg.archi.z_dim
+        if vae is None:
+            self.compression = 1
+            self.latent_dim = z_dim
+        else:
+            self.compression = vae_config.get("stride_t", 2) ** vae_config["down_t"]
+            self.latent_dim = vae.latent_dim
+            if vae_config["input_width"] != z_dim:
+                raise ValueError("VAE input width differs from the FB command width")
+        self.z_std = torch.ones(z_dim, device=device)
         self.delta_std = torch.ones_like(self.z_std)
         self.fb_batch_size = fb_batch_size
 
@@ -100,12 +106,13 @@ class MotionCodec:
     def prepare(self, batch):
         encoded = reencode_batch(batch, self.fb, self.device, self.fb_batch_size)
         z = encoded["fb_traj_embedding"]
-        lengths = batch["lengths"].tolist()
-        tokens, padded = self._sizes(lengths)
-        posterior_mean = self.vae.ae_encode if self.vae.ae else lambda x: self.vae.encode(x)[1].loc
-        latent = apply_at_clip_length(posterior_mean, z, padded, tokens)
-        if not torch.isfinite(latent).all():
-            raise ValueError("Frozen VAE produced non-finite motion latents")
+        latent = z
+        if self.vae is not None:
+            tokens, padded = self._sizes(batch["lengths"].tolist())
+            posterior_mean = self.vae.ae_encode if self.vae.ae else lambda x: self.vae.encode(x)[1].loc
+            latent = apply_at_clip_length(posterior_mean, z, padded, tokens)
+            if not torch.isfinite(latent).all():
+                raise ValueError("Frozen VAE produced non-finite motion latents")
         prepared = {
             "latent": latent,
             "z": z,
@@ -118,9 +125,11 @@ class MotionCodec:
         return prepared
 
     def decode(self, latent, lengths):
-        tokens, padded = self._sizes(lengths)
         with torch.autocast(self.device.type, enabled=False):
-            z = apply_at_clip_length(self.vae.decode, latent.float(), tokens, padded)
+            z = latent.float()
+            if self.vae is not None:
+                tokens, padded = self._sizes(lengths)
+                z = apply_at_clip_length(self.vae.decode, z, tokens, padded)
             return self.fb.project_z(z[:, :max(lengths)])
 
     def command_loss(self, latent, batch):
@@ -155,21 +164,39 @@ def humenv_schema(env, fps):
     return build_reference_schema(physics.model, mujoco)
 
 
-def codec_hashes(fb_source, vae_checkpoint, vae_config):
+def validate_vae_paths(space, vae_checkpoint, vae_config):
+    if space == "z":
+        if vae_checkpoint is not None or vae_config is not None:
+            raise ValueError("Omit --vae-checkpoint and --vae-config for diffusion in z")
+    elif space == "m":
+        if vae_checkpoint is None or vae_config is None:
+            raise ValueError("Diffusion in m requires --vae-checkpoint and --vae-config")
+    else:
+        raise ValueError(f"Unknown motion space {space!r}; expected 'm' or 'z'")
+
+
+def codec_hashes(fb_source, vae_checkpoint, vae_config, *, space="m"):
     from tex2bfm.artifacts import file_sha256
 
-    return {
+    validate_vae_paths(space, vae_checkpoint, vae_config)
+    hashes = {
         "fb_weights": file_sha256(fb_source / "model.safetensors"),
         "fb_config": file_sha256(fb_source / "config.json"),
-        "vae_weights": file_sha256(vae_checkpoint),
-        "vae_config": file_sha256(vae_config),
     }
+    if space == "m":
+        hashes.update(vae_weights=file_sha256(vae_checkpoint), vae_config=file_sha256(vae_config))
+    return hashes
 
 
-def load_codec(fb_source, vae_checkpoint, vae_config, device, fb_batch_size=4096):
-    from tex2bfm.models.vae.checkpoint import load_vae
+def load_codec(fb_source, vae_checkpoint, vae_config, device, fb_batch_size=4096, *, space="m"):
     from tex2bfm.physics.controller import load_fb
 
+    validate_vae_paths(space, vae_checkpoint, vae_config)
     fb = load_fb(fb_source, device)
+    if space == "z":
+        return MotionCodec(fb, None, None, device, fb_batch_size)
+
+    from tex2bfm.models.vae.checkpoint import load_vae
+
     vae, config = load_vae(vae_checkpoint, vae_config, device)
     return MotionCodec(fb, vae, config, device, fb_batch_size)

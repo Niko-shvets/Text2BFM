@@ -90,7 +90,7 @@ def reference_summary(rows):
         for label in labels:
             if label == "direct":
                 continue
-            baseline = "direct" if label == "vae" else "vae"
+            baseline = "vae" if label != "vae" and "vae" in averages else "direct"
             paired = [(row["scores"][baseline], row["scores"][label]) for row in group]
             values = [after["rollout_loss"] - before["rollout_loss"] for before, after in paired]
             deltas[f"{label}_minus_{baseline}"] = {
@@ -107,6 +107,7 @@ def reference_summary(rows):
 def evaluate_references(args, evaluator, extractor, builder, clips, codec, encoder, sample):
     output = args.output_root / "references"
     output.mkdir()
+    vaes = {"vae": (codec.vae, codec.compression)} if codec.vae is not None else {}
     rows = []
     with (output / "results.jsonl").open("w", encoding="utf-8") as log:
         for index, (expected, record) in enumerate(clips):
@@ -117,8 +118,7 @@ def evaluate_references(args, evaluator, extractor, builder, clips, codec, encod
             expected["reference_events_s"] = {name: events[name] for name in REFERENCE_EVENTS.get(expected["category"], ())
                                               if events[name] is not None}
             controls, executions = evaluate_controls(
-                evaluator, record, reference, expected, target_heading,
-                {"vae": (codec.vae, codec.compression)}, args.env_seed, extractor,
+                evaluator, record, reference, expected, target_heading, vaes, args.env_seed, extractor,
             )
             scores = {label: mean_metrics([value]) for label, value in controls.items()}
             archive = {f"reference_{key}": record[key][:horizon + 1] for key in ("qpos", "qvel")}
@@ -242,10 +242,11 @@ def run(args):
     args.max_steps = model.config.max_steps
     if not args.references_only and not 1 <= args.prompt_steps <= args.max_steps:
         raise ValueError(f"--prompt-steps must be in [1, {args.max_steps}]")
-    hashes = codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config)
+    space = checkpoint.get("space", "m")
+    hashes = codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config, space=space)
     if hashes != checkpoint["codec_hashes"]:
-        raise ValueError("FB/VAE weights and configs must match the diffusion checkpoint")
-    codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device)
+        raise ValueError("Codec weights and configs must match the diffusion checkpoint")
+    codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device, space=space)
     text_options = dict(checkpoint["text"]["encoder"])
     text_options["llm2vec_device"] = args.text_device or str(device)
     for key in ("llm2vec_base", "llm2vec_adapter"):
@@ -287,7 +288,7 @@ def run(args):
         args.output_root.mkdir(parents=True, exist_ok=True)
         write_json(args.output_root / "run_config.json", {
             "checkpoint": str(args.checkpoint.resolve()), "checkpoint_sha256": file_sha256(args.checkpoint),
-            "step": checkpoint["step"], "variant": model.config.variant,
+            "step": checkpoint["step"], "variant": model.config.variant, "space": space,
             "codec_hashes": hashes, "encoder": encoder.metadata, "manifest": manifest_info, "fps": fps,
             "reference_record_ids": [desc["task_name"] for desc, _ in clips], "sample_seeds": args.sample_seeds,
             "cfg": args.cfg, "inference_steps": args.inference_steps, "env_seed": args.env_seed,
@@ -327,8 +328,10 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("checkpoint", "fb-source", "vae-checkpoint", "vae-config", "output-root"):
+    for name in ("checkpoint", "fb-source", "output-root"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--vae-checkpoint", type=Path)
+    parser.add_argument("--vae-config", type=Path)
     suites = parser.add_mutually_exclusive_group()
     suites.add_argument("--references-only", action="store_true")
     suites.add_argument("--free-only", action="store_true")

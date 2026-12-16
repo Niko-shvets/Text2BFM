@@ -30,8 +30,8 @@ def load_model(checkpoint, device):
 def generate(model, codec, embedding, horizon, *, steps, guidance, seed, disable_plan=False, adapter=None,
              phase_text=None, phase_vectors=None, phase_boundaries=None, text_tokens=None, text_mask=None):
     """Sample latents and decode commands, using the same codec as training."""
-    if codec.compression != model.compression or codec.vae.latent_dim != model.latent_dim:
-        raise ValueError("VAE temporal compression or latent width differs from the generator checkpoint")
+    if codec.compression != model.compression or codec.latent_dim != model.latent_dim:
+        raise ValueError("Codec compression or feature width differs from the generator checkpoint")
     device = model.latent_mean.device
     lengths = torch.tensor([horizon], device=device)
     random = torch.Generator(device=device).manual_seed(seed)
@@ -46,9 +46,13 @@ def generate(model, codec, embedding, horizon, *, steps, guidance, seed, disable
     if adapter is not None:
         latent, _, _ = adapter(latent, sample.root, lengths, model)
     z = codec.decode(latent, [horizon])[0].cpu().numpy()
-    arrays = {"m": latent[0].cpu().numpy(), "z": z}
-    if adapter is not None:
-        arrays["m_base"] = sample.latent[0].cpu().numpy()
+    arrays = {"z": z}
+    if codec.vae is not None:
+        arrays["m"] = latent[0].cpu().numpy()
+        if adapter is not None:
+            arrays["m_base"] = sample.latent[0].cpu().numpy()
+    elif adapter is not None:
+        arrays["z_base"] = codec.decode(sample.latent, [horizon])[0].cpu().numpy()
     if sample.root is not None:
         frames = interval_frames(lengths, sample.latent.shape[1], model.compression)
         arrays["root_frames"] = np.r_[0, frames[0].cumsum(0).cpu().numpy()]
@@ -58,14 +62,16 @@ def generate(model, codec, embedding, horizon, *, steps, guidance, seed, disable
                 arrays["root" + suffix] = root[0].cpu().numpy()
                 arrays["root_xy_yaw" + suffix] = integrate_root(root, frames / model.config.fps)[0].cpu().numpy()
     if any(not np.isfinite(value).all() for value in arrays.values()):
-        raise RuntimeError("The generator or VAE produced non-finite values")
+        raise RuntimeError("The generator or codec produced non-finite values")
     return arrays
 
 
 def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_options=True, token_encoder=None):
     parser = argparse.ArgumentParser(description=description)
-    for name in ("checkpoint", "fb-source", "vae-checkpoint", "vae-config", "output"):
+    for name in ("checkpoint", "fb-source", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--vae-checkpoint", type=Path, required=not diffusion_options)
+    parser.add_argument("--vae-config", type=Path, required=not diffusion_options)
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--horizon", type=int, help="Motion transitions (default 120 or the supplied plan duration)")
     parser.add_argument("--inference-steps", type=int, default=50)
@@ -132,9 +138,14 @@ def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_o
         parser.error("--phase-prompts needs a phase-conditioned checkpoint and two nonempty sentences")
     from .data import codec_hashes, humenv_schema, load_codec
 
+    space = payload.get("space", "m")
+    try:
+        hashes = codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config, space=space)
+    except ValueError as error:
+        parser.error(str(error))
+    if hashes != payload["codec_hashes"]:
+        parser.error("Codec weights and configs must match the generator checkpoint")
     adapter = load_adapter(args.adapter_checkpoint, args.checkpoint, model) if args.adapter_checkpoint else None
-    if codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config) != payload["codec_hashes"]:
-        parser.error("FB/VAE weights and configs must match the generator checkpoint")
     options = dict(payload["text"]["encoder"])
     for key in ("llm2vec_base", "llm2vec_adapter"):
         if (override := getattr(args, key)) is not None:
@@ -152,7 +163,7 @@ def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_o
     if plan:
         plan_json = json.dumps(plan.as_dict(fps), ensure_ascii=False, indent=2)
         print(plan_json, flush=True)
-    codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device)
+    codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device, space=space)
     encoder = OnlineTextEncoder(**options)
     embedding = encoder([args.prompt])["vtxt"].to(torch.bfloat16)
     phase_text = phase_boundaries = None
