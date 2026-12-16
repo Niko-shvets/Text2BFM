@@ -96,17 +96,22 @@ def parse_plan(data, fps, horizon=None, *, relative=False):
     return MotionPlan(tuple(texts), tuple(edges[1:-1]), horizon)
 
 
-@torch.inference_mode()
-def plan_motion(prompt, fps, horizon, model_name, device):
-    """Run the instruction model before allocating the LLM2Vec encoder."""
+def load_planner(model_name, device):
+    """Load the tokenizer and instruction model for reuse across prompts."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_name)
+    dtype = torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
+    planner = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype, device_map={"": str(device)}).eval()
+    return tokenizer, planner
+
+
+@torch.inference_mode()
+def plan_with_loaded_model(prompt, fps, horizon, tokenizer, planner, device):
+    """Use a loaded instruction model to split the prompt into timed phases."""
     messages = [{"role": "system", "content": PLANNER_INSTRUCTIONS}, {"role": "user", "content": prompt}]
     chat = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     inputs = tokenizer(chat, add_special_tokens=False, return_tensors="pt").to(device)
-    dtype = torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
-    planner = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype, device_map={"": str(device)}).eval()
     output = planner.generate(**inputs, max_new_tokens=1024, do_sample=False)
     reply = tokenizer.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
     reply = reply.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
@@ -114,3 +119,9 @@ def plan_motion(prompt, fps, horizon, model_name, device):
         return parse_plan(json.loads(reply), fps, horizon, relative=True)
     except ValueError as error:
         raise ValueError(f"Invalid planner output ({error}). Supply explicit timing via --mix-plan.") from error
+
+
+def plan_motion(prompt, fps, horizon, model_name, device):
+    """Load the planner for a one-off request from the CLI."""
+    tokenizer, planner = load_planner(model_name, device)
+    return plan_with_loaded_model(prompt, fps, horizon, tokenizer, planner, device)
