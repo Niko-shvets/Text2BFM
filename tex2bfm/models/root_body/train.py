@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader, Subset
 from tqdm.auto import tqdm
 
 from tex2bfm.physics.reference import ReferenceMotionBuilder, ReferenceMotionBuilderConfig, RunningReferenceStats
+from tex2bfm.models.motion_discriminator import AdversarialTraining, add_discriminator_args, validate_discriminator_args
 from tex2bfm.artifacts import file_sha256
 from tex2bfm.data.shards import GroupLengthBatchSampler
 from .data import MotionDataset, collate
@@ -85,6 +86,7 @@ def run(args, config):
     model = RootBodyFlow(schema.r_gen_dim, sample[1].shape[-1], heading_base=heading_base, **model_config)
     fit_normalization(train, model, config["stats_clips"], rng)
     model.to(device)
+    adversary = AdversarialTraining.create(args, schema, model.motion_mean, model.motion_std)
     ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(config["ema_decay"])).eval()
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["learning_rate"], weight_decay=config["weight_decay"])
     warmup = min(config["warmup_steps"], steps - 1)
@@ -114,6 +116,8 @@ def run(args, config):
         "amp_dtype": args.amp_dtype, "batch_accumulation": args.accumulate,
         "val_record_ids": [val.records[i].record_id for i in indices],
     }
+    if adversary:
+        provenance["motion_discriminator"] = adversary.config
     (output / "run_config.json").write_text(json.dumps(provenance, indent=2) + "\n")
     print(f"Train {len(train):,} clips / val {len(val):,} clips, effective batch {batch_size * args.accumulate}")
 
@@ -137,6 +141,8 @@ def run(args, config):
         progress = tqdm(range(1, steps + 1), unit="step")
         for step in progress:
             optimizer.zero_grad(set_to_none=True)
+            if adversary:
+                adversary.begin(step)
             teacher = 0.5 * min(1., max(0., (
                 config["phase_teacher_steps"] + config["phase_ramp_steps"] - step
             ) / max(1, config["phase_ramp_steps"])))
@@ -146,11 +152,13 @@ def run(args, config):
                 batch = {key: value.to(device, non_blocking=True) for key, value in raw.items()}
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
                     loss, metrics = model.loss(batch, teacher_prob=teacher, cfg_dropout=config["cfg_dropout"],
-                                               **loss_weights)
-                (loss / args.accumulate).backward()
+                                               adversary=adversary, **loss_weights)
+                ((loss + metrics.get("discriminator", 0.)) / args.accumulate).backward()
                 for key, value in {"loss": loss, **metrics}.items():
                     totals[key] = totals.get(key, 0.) + float(value.detach()) / args.accumulate
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            if adversary:
+                totals["discriminator_grad_norm"] = float(adversary.step())
             optimizer.step()
             schedule.step()
             ema.update_parameters(model)
@@ -167,6 +175,8 @@ def run(args, config):
                                      allow_nan=False) + "\n")
                 log.flush()
                 checkpoint = dict(**provenance, step=step, model_state=ema.module.state_dict(), val=result)
+                if adversary:
+                    checkpoint.update(adversary.checkpoint())
                 name = output / f"ckpt_step_{step:09d}.pt"
                 temporary = name.with_suffix(".tmp")
                 torch.save(checkpoint, temporary)
@@ -194,7 +204,9 @@ def main(argv=None):
     parser.add_argument("--accumulate", type=int, default=1)
     for name in ("steps", "batch-size", "val-every", "val-clips", "stats-clips"):
         parser.add_argument(f"--{name}", type=int)
+    add_discriminator_args(parser, direct=True)
     args = parser.parse_args(argv)
+    validate_discriminator_args(parser, args)
     defaults = json.loads(Path(__file__).with_name("config.json").read_text())
     overrides = json.loads(args.config.read_text())
     if unknown := set(overrides) - set(defaults):

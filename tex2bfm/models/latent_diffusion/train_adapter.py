@@ -15,6 +15,7 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
+from tex2bfm.models.motion_discriminator import AdversarialTraining, add_discriminator_args, validate_discriminator_args
 from tex2bfm.artifacts import file_sha256
 from tex2bfm.evaluation.compare import signed_heading, tail_heading, write_json
 from tex2bfm.evaluation.surrogate_gradient import balanced_tasks, load_diffusion, w05_validation_index
@@ -108,6 +109,9 @@ def cache_samples(dataset, indices, denoiser, encoder, evaluator, collator, args
             target = torch.from_numpy(collator.encode(qpos, qvel))
             initial = torch.as_tensor(np.concatenate((qpos[0], qvel[0])), dtype=torch.float32)
             targets.append(dict(length=record["z_length"], target=target, initial=initial))
+            if not validation and (args.adversarial_weight or args.feature_matching_weight) and args.discriminator_real == "surrogate":
+                obs = torch.as_tensor(record["observation"][1:], device=device, dtype=torch.float32)
+                targets[-1]["z_gt"] = evaluator.agent.goal_inference(next_obs=obs).float().cpu()
             if validation:
                 targets[-1]["reference"] = evaluator.reference(record, record["z_length"])
                 targets[-1]["target_yaw"] = tail_heading(signed_heading(qpos[:, evaluator.root_rotation]), evaluator.fps)
@@ -127,12 +131,14 @@ def cache_samples(dataset, indices, denoiser, encoder, evaluator, collator, args
 def collate_samples(items):
     batch = {key: pad_sequence([item[key] for item in items], batch_first=True)
              for key in ("latent", "root", "target")}
+    if "z_gt" in items[0]:
+        batch["z_gt"] = pad_sequence([item["z_gt"] for item in items], batch_first=True)
     batch["initial"] = torch.stack([item["initial"] for item in items])
     batch["lengths"] = torch.tensor([item["length"] for item in items])
     return batch
 
 
-def execution_loss(adapter, denoiser, codec, surrogate, batch, *, yaw_weight, penalize_incomplete):
+def execution_loss(adapter, denoiser, codec, surrogate, batch, *, yaw_weight, penalize_incomplete, adversary=None):
     lengths = batch["lengths"]
     corrected, step, tokens = adapter(batch["latent"], batch["root"], lengths, denoiser)
     commands = codec.decode(corrected, lengths.tolist())
@@ -143,7 +149,12 @@ def execution_loss(adapter, denoiser, codec, surrogate, batch, *, yaw_weight, pe
         loss = loss + 0.1 * masked_mean(F.softplus(-completion), mask)
     magnitude = clip_mean(step.square(), tokens)
     smoothness = clip_mean(step.diff(dim=1).square(), tokens[:, 1:] & tokens[:, :-1])
-    return loss + 0.005 * magnitude.mean() + 0.002 * smoothness.mean(), magnitude.mean().sqrt()
+    terms = {}
+    if adversary:
+        extra, terms = adversary.loss(prediction, batch["target"], mask, surrogate=surrogate,
+                                      z_gt=batch.get("z_gt"), initial=batch["initial"])
+        loss = loss + extra
+    return loss + 0.005 * magnitude.mean() + 0.002 * smoothness.mean(), magnitude.mean().sqrt(), terms
 
 
 @torch.no_grad()
@@ -210,6 +221,7 @@ def run(args):
         surrogate = RolloutReferenceModel(reference_schema, fps, **surrogate_config)
         surrogate.load_state_dict(surrogate_checkpoint.pop("model_state"), strict=True)
         surrogate.to(device).eval().requires_grad_(False)
+        adversary = AdversarialTraining.create(args, reference_schema, surrogate.reference_mean, surrogate.reference_std)
         selections, sources = select_sources(args, diffusion_checkpoint, surrogate_checkpoint, evaluator, schema, resources)
         rng = np.random.default_rng(args.seed)
         train, validation = [], {}
@@ -228,6 +240,8 @@ def run(args):
                           reference_epoch=surrogate_checkpoint["epoch"], same_vae=surrogate_checkpoint.get("vae_sha256") == hashes["vae_weights"]
                           and surrogate_checkpoint.get("vae_config_sha256") == hashes["vae_config"],
                           args={key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()})
+        if adversary:
+            provenance["motion_discriminator"] = adversary.config
         args.output_root.mkdir(parents=True, exist_ok=True)
         with (args.output_root / "metrics.jsonl").open("x", encoding="utf-8") as log:
             write_json(args.output_root / "run_config.json", provenance)
@@ -239,6 +253,8 @@ def run(args):
                 log.write(json.dumps(row, allow_nan=False) + "\n")
                 log.flush()
                 payload = dict(provenance, epoch=epoch, model_state=adapter.state_dict(), validation=scores)
+                if adversary:
+                    payload.update(adversary.checkpoint())
                 save_checkpoint(args.output_root / "last.pt", payload)
                 if best_epoch:
                     save_checkpoint(args.output_root / "best.pt", payload)
@@ -249,12 +265,21 @@ def run(args):
             for epoch in range(1, args.epochs + 1):
                 adapter.train()
                 totals = np.zeros(2)
-                for batch in tqdm(loader, desc=f"Adapter epoch {epoch}"):
+                diagnostics = {}
+                for index, batch in enumerate(tqdm(loader, desc=f"Adapter epoch {epoch}"), 1):
+                    if adversary:
+                        adversary.begin((epoch - 1) * len(loader) + index)
                     optimizer.zero_grad(set_to_none=True)
                     batch = {key: value.to(device) for key, value in batch.items()}
-                    loss, rms = execution_loss(adapter, denoiser, codec, surrogate, batch, yaw_weight=args.reference_yaw_weight,
-                                               penalize_incomplete=surrogate_checkpoint["has_incomplete"])
-                    loss.backward()
+                    loss, rms, terms = execution_loss(
+                        adapter, denoiser, codec, surrogate, batch, yaw_weight=args.reference_yaw_weight,
+                        penalize_incomplete=surrogate_checkpoint["has_incomplete"], adversary=adversary,
+                    )
+                    (loss + terms.get("discriminator", 0.)).backward()
+                    if adversary:
+                        terms["discriminator_grad_norm"] = adversary.step()
+                        for key, value in terms.items():
+                            diagnostics[key] = diagnostics.get(key, 0.) + float(value.detach()) * len(batch["lengths"]) / len(train)
                     torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0, error_if_nonfinite=True)
                     optimizer.step()
                     totals += np.array([loss.item(), rms.item()]) * len(batch["lengths"])
@@ -268,7 +293,7 @@ def run(args):
                     best = cost
                 loss, rms = totals / len(train)
                 save_epoch(epoch, scores, best_epoch=improved,
-                           train_metrics=dict(loss=float(loss), step_rms=float(rms * args.step_rms)))
+                           train_metrics=dict(loss=float(loss), step_rms=float(rms * args.step_rms), **diagnostics))
 
 
 def main(argv=None):
@@ -298,7 +323,9 @@ def main(argv=None):
     parser.add_argument("--reference-yaw-weight", type=float, default=0.)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--env-seed", type=int, default=42)
+    add_discriminator_args(parser)
     args = parser.parse_args(argv)
+    validate_discriminator_args(parser, args)
     if not (args.cache_manifest or args.v2_dataset):
         parser.error("Supply --cache-manifest, --v2-dataset or both")
     if min(args.max_steps, args.train_clips, args.val_clips, args.batch_size, args.sample_batch_size,

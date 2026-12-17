@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 from dataclasses import asdict
+from functools import partial
 import json
 import math
 from pathlib import Path
@@ -14,6 +15,7 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from torch.utils.data import DataLoader, Subset
 from tqdm.auto import tqdm
 
+from tex2bfm.models.rollout_surrogate.checkpoint import load_reference_model
 from tex2bfm.artifacts import file_sha256
 from tex2bfm.data.shards import GroupLengthBatchSampler
 from tex2bfm.models.latent_diffusion.data import (
@@ -22,6 +24,9 @@ from tex2bfm.models.latent_diffusion.data import (
 from tex2bfm.models.latent_diffusion.text import load_or_encode
 from tex2bfm.models.latent_diffusion.train import fit_normalization, make_schedule, save_checkpoint
 from tex2bfm.text.online import LLM2VEC_ADAPTER, LLM2VEC_BASE, OnlineTextEncoder
+from tex2bfm.models.motion_discriminator import (
+    AdversarialTraining, add_discriminator_args, validate_discriminator_args, execution_loss,
+)
 from .model import CHECKPOINT_FORMAT, FlowConfig, LatentFlowMatching
 
 
@@ -43,7 +48,24 @@ def run(args, model_config, training, *, trainer=None, include_text_features=Fal
 def train_flow(args, model_config, training, device, schema, train, val, hashes, started, *,
                model_class=LatentFlowMatching, checkpoint_format=CHECKPOINT_FORMAT, metadata=None):
     output = args.output_root
-    text_cache = args.text_cache or output / "llm2vec.safetensors"
+    parent = None
+    metadata = dict(metadata or {})
+    if args.init_checkpoint:
+        parent = torch.load(args.init_checkpoint, map_location="cpu", weights_only=True)
+        expected = dict(format=checkpoint_format, space=args.space, codec_hashes=hashes, schema=schema.to_dict())
+        for key, value in expected.items():
+            if parent.get(key) != value:
+                raise ValueError(f"Incompatible flow checkpoint: {key}")
+        config = dict(parent["model_config"])
+        # B and D have identical networks. D adds the command losses.
+        if config["variant"] in ("B", "D") and model_config.variant in ("B", "D"):
+            config["variant"] = model_config.variant
+        if config != asdict(model_config):
+            raise ValueError("Use the same model configuration as the initial flow checkpoint")
+        metadata["init_checkpoint"] = dict(path=str(args.init_checkpoint.resolve()), step=parent["step"],
+                                           sha256=file_sha256(args.init_checkpoint))
+    cached = Path(parent["text_cache"]) if parent else None
+    text_cache = args.text_cache or (cached if cached and cached.is_file() else output / "llm2vec.safetensors")
     encoder = OnlineTextEncoder(
         global_encoder="llm2vec", llm2vec_device=args.text_device or args.device,
         llm2vec_base=args.llm2vec_base, llm2vec_adapter=args.llm2vec_adapter, local_files_only=args.local_files_only,
@@ -54,7 +76,6 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
 
     codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device, args.fb_batch_size,
                        space=args.space)
-    collator = make_collator(codec, model_config, schema)
     steps, batch_size = training["steps"], training["batch_size"]
     rng = np.random.default_rng(args.seed)
     stats_indices = sorted(rng.choice(len(train), min(len(train), training["stats_clips"]), replace=False))
@@ -62,10 +83,35 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
 
     torch.manual_seed(args.seed)
     model = model_class(model_config, codec.latent_dim, OnlineTextEncoder.global_dim, codec.compression).to(device)
-    use_commands = model_config.variant == "D"
-    stats_loader = DataLoader(Subset(train, stats_indices), batch_size=batch_size, collate_fn=collator)
-    fit_normalization(stats_loader, model, codec, schema, fit_commands=use_commands)
+    use_commands = model_config.variant == "D" or args.reference_model is not None
+    stats_records = [train.records[i].record_id for i in stats_indices]
+    if parent:
+        model.load_state_dict(parent.pop("model_state"), strict=True)
+        stats_records = parent["stats_record_ids"]
+    scales = parent.get("command_scales") if parent and use_commands else None
+    if scales:
+        codec.z_std.copy_(torch.tensor(scales["z"]))
+        codec.delta_std.copy_(torch.tensor(scales["delta_z"]))
+    if parent is None or (use_commands and not scales):
+        stats_collator = make_collator(codec, model_config, schema)
+        stats_loader = DataLoader(Subset(train, stats_indices), batch_size=batch_size, collate_fn=stats_collator)
+        fit_normalization(stats_loader, model, codec, schema, fit_motion=parent is None, fit_commands=use_commands)
     train.close()
+
+    reference_collator = adversary = decoded = None
+    if args.reference_model:
+        surrogate, reference_collator, options = load_reference_model(args.reference_model, model_config.fps, codec.fb, device, hashes)
+        options.update(weight=args.reference_loss_weight, yaw_weight=args.reference_yaw_weight,
+                       max_samples=args.reference_max_samples, time_min=args.reference_time_min,
+                       time_max=args.reference_time_max)
+        adversary = AdversarialTraining.create(args, surrogate.schema, surrogate.reference_mean, surrogate.reference_std)
+        if adversary:
+            options.update(adversary.config)
+        metadata["execution"] = options
+        print(f"Frozen z → R from {args.reference_model} (same VAE: {options['same_vae']})")
+        decoded = partial(execution_loss, codec=codec, surrogate=surrogate, adversary=adversary, options=options)
+    collator = make_collator(codec, model_config, schema, reference_collator=reference_collator,
+                             reference_max_samples=args.reference_max_samples)
     ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(training["ema_decay"])).eval()
     optimizer = torch.optim.AdamW(model.parameters(), lr=training["learning_rate"],
                                   weight_decay=training["weight_decay"])
@@ -83,20 +129,20 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
     )
     val_loader = DataLoader(Subset(val, val_indices), batch_size=batch_size, collate_fn=collator)
     provenance = {
-        **(metadata or {}),
+        **metadata,
         "format": checkpoint_format, "space": args.space, "model_config": asdict(model_config), "training": training,
         "latent_dim": model.latent_dim, "text_dim": model.text_dim, "compression": codec.compression,
         "seed": args.seed, "val_seed": args.val_seed, "accumulate": args.accumulate, "amp_dtype": args.amp_dtype,
         "manifest": str(args.cache_manifest.resolve()), "manifest_sha256": file_sha256(args.cache_manifest),
         "text_cache": str(text_cache.resolve()), "text": vectors.metadata,
         "codec_hashes": hashes, "schema": schema.to_dict(), "best_metric": "flow",
-        "stats_record_ids": [train.records[i].record_id for i in stats_indices],
+        "stats_record_ids": stats_records,
         "val_record_ids": [val.records[i].record_id for i in val_indices],
     }
     if use_commands:
         provenance["command_scales"] = {"z": codec.z_std.tolist(), "delta_z": codec.delta_std.tolist()}
     use_amp = device.type == "cuda" and args.amp_dtype == "bfloat16"
-    command_loss = codec.command_loss if use_commands else None
+    command_loss = codec.command_loss if use_commands and decoded is None else None
     train_noise = torch.Generator(device=device).manual_seed(args.seed)
 
     def batch_loss(active_model, raw, random, cfg_dropout):
@@ -106,7 +152,8 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
             batch["ctxt_qwen"] = raw["ctxt_qwen"].to(device, non_blocking=True)
             batch["ctxt_mask"] = raw["ctxt_mask"].to(device, non_blocking=True)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
-            return active_model.loss(batch, generator=random, cfg_dropout=cfg_dropout, command_loss=command_loss)
+            return active_model.loss(batch, generator=random, cfg_dropout=cfg_dropout, command_loss=command_loss,
+                                     decoded_loss=decoded)
 
     @torch.no_grad()
     def validate():
@@ -115,8 +162,10 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
         for raw in val_loader:
             loss, terms = batch_loss(ema.module, raw, random, 0.)
             for name, value in {"loss": loss, **terms}.items():
-                totals[name] = totals.get(name, 0.) + float(value) * len(raw["lengths"])
-        return {name: value / len(val_indices) for name, value in totals.items()}
+                count = 1 if name == "reference_clips" else len(raw["lengths"])
+                totals[name] = totals.get(name, 0.) + float(value) * count
+        return {name: value if name == "reference_clips" else value / len(val_indices)
+                for name, value in totals.items()}
 
     print(f"Flow matching {model_config.variant} in {args.space}, {len(train):,} train clips, "
           f"{len(val_indices):,} validation clips, effective batch {batch_size * args.accumulate}")
@@ -128,14 +177,21 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
         progress = tqdm(range(1, steps + 1), unit="step")
         for step in progress:
             optimizer.zero_grad(set_to_none=True)
+            if adversary:
+                adversary.begin(step)
             lr = optimizer.param_groups[0]["lr"]
             totals = {}
             for _ in range(args.accumulate):
                 loss, terms = batch_loss(model, next(batches), train_noise, training["cfg_dropout"])
-                (loss / args.accumulate).backward()
+                # The hinge loss sees detached executions. The generator sees a frozen D.
+                ((loss + terms.get("discriminator", 0.)) / args.accumulate).backward()
                 for name, value in {"loss": loss, **terms}.items():
-                    totals[name] = totals.get(name, 0) + value.detach() / args.accumulate
+                    divisor = 1 if name == "reference_clips" else args.accumulate
+                    totals[name] = totals.get(name, 0) + value.detach() / divisor
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            if adversary:
+                totals["adversarial_ramp"] = adversary.ramp
+                totals["discriminator_grad_norm"] = adversary.step()
             optimizer.step()
             schedule.step()
             ema.update_parameters(model)
@@ -152,11 +208,15 @@ def train_flow(args, model_config, training, device, schema, train, val, hashes,
                 log.flush()
                 tqdm.write(f"Validation {step}: flow={metrics['flow']:.5f}")
                 payload = dict(provenance, step=step, model_state=ema.module.state_dict(), val=metrics)
+                if adversary:
+                    payload.update(adversary.checkpoint())
                 if not args.best_only:
                     save_checkpoint(output / f"ckpt_step_{step:09d}.pt", payload)
                 if metrics["flow"] < best:
                     best = metrics["flow"]
                     save_checkpoint(output / "best.pt", payload)
+    if reference_collator is not None:
+        reference_collator.close()
 
 
 def training_parser(description):
@@ -168,6 +228,14 @@ def training_parser(description):
     parser.add_argument("--vae-config", type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--variant", choices=("A", "B", "C", "D"))
+    parser.add_argument("--init-checkpoint", type=Path, help="Initialize the generator from compatible flow EMA weights")
+    parser.add_argument("--reference-model", type=Path, help="Enable command and execution losses via a frozen z → R")
+    parser.add_argument("--reference-loss-weight", type=float, default=.05)
+    parser.add_argument("--reference-yaw-weight", type=float, default=0.)
+    parser.add_argument("--reference-max-samples", type=int, default=8, help="Reference clips prepared per microbatch")
+    parser.add_argument("--reference-time-min", type=float, default=.5)
+    parser.add_argument("--reference-time-max", type=float, default=.95)
+    add_discriminator_args(parser)
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--best-only", action="store_true", help="Save best.pt without numbered checkpoints")
     parser.add_argument("--device", default="cuda:0")
@@ -222,6 +290,18 @@ def parse_training_args(parser, argv, config_path, config_class):
         parser.error(str(error))
     if args.num_workers < 0 or min(args.accumulate, args.text_batch_size, args.fb_batch_size) < 1:
         parser.error("Use nonnegative workers and positive accumulation and encoder batch sizes")
+    validate_discriminator_args(parser, args)
+    weights = (args.reference_loss_weight, args.reference_yaw_weight)
+    if any(not math.isfinite(w) or w < 0 for w in weights):
+        parser.error("Execution loss weights must be finite and nonnegative")
+    if not args.reference_model and args.reference_yaw_weight:
+        parser.error("Reference yaw loss requires --reference-model")
+    if args.reference_model and not (args.reference_loss_weight or args.adversarial_weight or args.feature_matching_weight):
+        parser.error("Enable a reference, adversarial or feature matching loss with --reference-model")
+    if not 0 <= args.reference_time_min < args.reference_time_max <= 1:
+        parser.error("Require 0 <= reference time min < max <= 1")
+    if args.reference_max_samples < 1:
+        parser.error("Use a positive reference sample count")
     if min(args.seed, args.val_seed) < 0 or max(args.seed, args.val_seed) >= 2**32:
         parser.error("Seeds must be in [0, 2**32)")
     if args.output_root.exists():

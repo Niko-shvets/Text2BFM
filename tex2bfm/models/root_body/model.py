@@ -109,7 +109,7 @@ class RootBodyFlow(nn.Module):
                          features, memory, motion_mask, text_mask)
         return torch.cat((root_flow, body), dim=-1)
 
-    def loss(self, batch, *, teacher_prob, cfg_dropout, path_weight, yaw_weight, generator=None):
+    def loss(self, batch, *, teacher_prob, cfg_dropout, path_weight, yaw_weight, generator=None, adversary=None):
         clean = (batch["motion"] - self.motion_mean) / self.motion_std
         mask = batch["motion_mask"]
         noise = torch.randn(clean.shape, device=clean.device, generator=generator)
@@ -151,7 +151,15 @@ class RootBodyFlow(nn.Module):
         path = (masked_mean(short_error[..., :2], short_mask) + masked_mean(whole_error[..., :2], whole_mask)) / 2
         yaw = (masked_mean(short_error[..., 2], short_mask) + masked_mean(whole_error[..., 2], whole_mask)) / 2
         loss = flow_loss + path_weight * path + yaw_weight * yaw + self.phase_loss_weight * phase_loss
-        return loss, {"flow": flow_loss, "path": path, "yaw": yaw, "phase": phase_loss}
+        terms = {"flow": flow_loss, "path": path, "yaw": yaw, "phase": phase_loss}
+        if adversary:
+            # Frame zero is given to both stages. Score only the generated poses.
+            valid = mask[:, 1:] & ((time >= .5) & (time <= .95))[:, None]
+            motion = predicted[:, 1:] * self.motion_std + self.motion_mean
+            extra, metrics = adversary.loss(motion, batch["motion"][:, 1:], valid)
+            loss = loss + extra
+            terms.update(metrics)
+        return loss, terms
 
     @torch.no_grad()
     def sample(self, text, text_mask, initial_pose, horizon, *, steps, guidance, generator=None):

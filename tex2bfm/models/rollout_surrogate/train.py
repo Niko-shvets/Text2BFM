@@ -11,6 +11,7 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset, Subset
 
 from tex2bfm.physics.reference import RunningReferenceStats
+from tex2bfm.models.motion_discriminator import AdversarialTraining, add_discriminator_args, validate_discriminator_args
 from tex2bfm.artifacts import file_sha256
 from tex2bfm.models.rollout_surrogate.model import RolloutReferenceModel, masked_mean
 from tex2bfm.models.rollout_surrogate.data import ReferenceCollator
@@ -124,6 +125,7 @@ def run(args):
         mean.copy_(torch.as_tensor(stats.mean))
         std.copy_(torch.as_tensor(np.maximum(np.sqrt(stats.m2 / stats.count), 0.05)))
 
+    adversary = AdversarialTraining.create(args, schema, model.reference_mean, model.reference_std)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     output.mkdir(parents=True, exist_ok=True)
     metadata = {
@@ -136,6 +138,8 @@ def run(args):
         "train_clips": len(train), "validation_clips": len(val),
         "validation_tasks": [dataset.tasks[i] for i in val.indices],
     }
+    if adversary:
+        metadata["motion_discriminator"] = adversary.config
     if dataset.source_groups is None:
         metadata.update(split_seed=dataset.config["split_seed"], val_ratio=dataset.config["val_ratio"])
     else:
@@ -155,7 +159,7 @@ def run(args):
                 pair_error = pair_without_z = pair_elements = 0
                 phase = "train" if training else "val"
                 with torch.set_grad_enabled(training):
-                    for raw in tqdm(loader, desc=f"{epoch}/{args.epochs} {phase}", unit="batch"):
+                    for index, raw in enumerate(tqdm(loader, desc=f"{epoch}/{args.epochs} {phase}", unit="batch"), 1):
                         batch = {key: value.to(device, non_blocking=True) for key, value in raw.items()}
                         commands, frames = batch["command_mask"], batch["frame_mask"]
                         prediction, completion = model(batch["z"], batch["initial_state"], commands)
@@ -168,8 +172,15 @@ def run(args):
                             raise RuntimeError(f"Non-finite {phase} loss")
                         if training:
                             optimizer.zero_grad(set_to_none=True)
-                            loss.backward()
+                            if adversary:
+                                adversary.begin((epoch - 1) * len(loader) + index)
+                                extra, metrics = adversary.loss(prediction, batch["reference"], frames)
+                                loss = loss + extra
+                                losses.update(metrics)
+                            (loss + losses.get("discriminator", 0.)).backward()
                             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                            if adversary:
+                                losses["discriminator_grad_norm"] = adversary.step()
                             optimizer.step()
                         elif len(batch["pairs"]):
                             a, b = batch["pairs"].unbind(dim=1)
@@ -193,6 +204,8 @@ def run(args):
                 print(json.dumps(row), flush=True)
                 if not training:
                     payload = {**metadata, "epoch": epoch, "model_state": model.state_dict(), "validation": row}
+                    if adversary:
+                        payload.update(adversary.checkpoint())
                     names = ("last.pt", "best.pt") if row["loss"] < best else ("last.pt",)
                     best = min(best, row["loss"])
                     for name in names:
@@ -219,7 +232,9 @@ def main(argv=None):
     parser.add_argument("--attention-heads", type=int, default=4, help="Attention heads per Transformer layer")
     parser.add_argument("--val-ratio", type=float, default=0.1, help="Hold out whole clips within the rollout collection")
     parser.add_argument("--seed", type=int, default=42)
+    add_discriminator_args(parser, direct=True)
     args = parser.parse_args(argv)
+    validate_discriminator_args(parser, args)
     if (min(args.epochs, args.batch_size, args.width, args.depth) < 1 or args.num_workers < 0
             or not 0 < args.val_ratio < 1 or not math.isfinite(args.learning_rate)
             or args.learning_rate <= 0 or args.seed < 0):

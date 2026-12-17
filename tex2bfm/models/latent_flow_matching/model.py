@@ -58,7 +58,7 @@ class LatentFlowMatching(LatentMotionBackbone):
             condition = torch.cat((self.null_text.expand_as(condition), condition))
         return condition, None
 
-    def loss(self, batch, *, cfg_dropout=.1, generator=None, command_loss=None, **text_options):
+    def loss(self, batch, *, cfg_dropout=.1, generator=None, command_loss=None, decoded_loss=None, **text_options):
         latent, lengths = batch["latent"], batch["lengths"]
         frames = interval_frames(lengths, latent.shape[1], self.compression)
         mask = frames > 0
@@ -75,11 +75,14 @@ class LatentFlowMatching(LatentMotionBackbone):
         if root is not None:
             losses.update(self.root_losses(root, batch["root"], frames, mask))
             total = total + .25 * losses["root"] + .10 * (losses["xy"] + losses["yaw"])
-        if self.config.variant == "D":
-            if command_loss is None:
-                raise ValueError("Variant D requires the FB command loss")
+        if decoded_loss is not None or self.config.variant == "D":
             endpoint = state + (1 - time[:, None, None]) * velocity
             prediction = endpoint * self.latent_std + self.latent_mean
+            if decoded_loss is not None:
+                extra, terms = decoded_loss(prediction, batch, time)
+                return total + extra, {**losses, **terms}
+            if command_loss is None:
+                raise ValueError("Variant D requires the FB command loss")
             commands, delta = command_loss(prediction, batch)
             losses.update(z=(time * commands).mean(), delta_z=(time * delta).mean())
             total = total + .10 * losses["z"] + .05 * losses["delta_z"]

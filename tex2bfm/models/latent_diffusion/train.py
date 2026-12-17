@@ -15,6 +15,10 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from torch.utils.data import ConcatDataset, DataLoader, Subset
 from tqdm.auto import tqdm
 
+from tex2bfm.models.motion_discriminator import (
+    AdversarialTraining, add_discriminator_args, validate_discriminator_args, execution_loss,
+)
+from tex2bfm.models.rollout_surrogate.checkpoint import load_reference_model
 from tex2bfm.artifacts import file_sha256
 from tex2bfm.data.shards import GroupLengthBatchSampler, MixedBatchSampler
 from tex2bfm.physics.reference.normalization import RunningReferenceStats
@@ -71,32 +75,6 @@ def fit_normalization(loader, model, codec, schema, *, fit_motion=True, fit_comm
             getattr(model, f"{name}_mean").copy_(torch.from_numpy(result.mean))
         owner = codec if name in ("z", "delta") else model
         getattr(owner, f"{name}_std").copy_(torch.from_numpy(result.std))
-
-
-def load_reference_model(path, fps, codec, hashes):
-    from tex2bfm.models.rollout_surrogate.data import ReferenceCollator
-    from tex2bfm.models.rollout_surrogate.model import RolloutReferenceModel
-
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    expected = dict(format="rollout_reference_v1", fps=fps, fb_sha256=hashes["fb_weights"],
-                    fb_config_sha256=hashes["fb_config"])
-    for key, value in expected.items():
-        if checkpoint.get(key) != value:
-            raise ValueError(f"Reference model differs from the diffusion stack in {key}")
-    probe = ReferenceCollator(fps).builder
-    with closing(probe.environment):
-        schema = probe.schema
-    config = checkpoint["model_config"]
-    if checkpoint["schema"] != schema.to_dict() or config["z_dim"] != codec.fb.cfg.archi.z_dim:
-        raise ValueError("Reference model uses a different HumEnv schema or FB latent width")
-    reference = RolloutReferenceModel(schema, fps, **config)
-    reference.load_state_dict(checkpoint.pop("model_state"), strict=True)
-    metadata = dict(path=str(path.resolve()), sha256=file_sha256(path), epoch=checkpoint["epoch"],
-                    same_vae="vae_weights" in hashes
-                    and checkpoint.get("vae_sha256") == hashes["vae_weights"]
-                    and checkpoint.get("vae_config_sha256") == hashes["vae_config"],
-                    penalize_incomplete=checkpoint["has_incomplete"])
-    return reference.to(codec.device).eval().requires_grad_(False), ReferenceCollator(fps), metadata
 
 
 def decoded_execution_loss(latent, batch, alpha, *, codec, reference_model, reference_weight,
@@ -215,7 +193,7 @@ def run(args, model_config, training):
     reference_model = reference_collator = reference_metadata = None
     if args.reference_model is not None:
         reference_model, reference_collator, reference_metadata = load_reference_model(
-            args.reference_model, model_config.fps, codec, hashes,
+            args.reference_model, model_config.fps, codec.fb, device, hashes,
         )
         reference_metadata.update(weight=args.reference_loss_weight, yaw_weight=args.reference_yaw_weight,
                                   warmup_steps=args.reference_warmup_steps, ramp_steps=args.reference_ramp_steps,
@@ -303,7 +281,12 @@ def run(args, model_config, training):
         validation["v2"] = DataLoader(Subset(v2_val, indices), **loader_options)
 
     denoising_metric = "z_denoise" if args.space == "z" else "m"
-    best_metric = "loss" if reference_model is not None else denoising_metric
+    adversary = None
+    if reference_model is not None:
+        adversary = AdversarialTraining.create(args, reference_model.schema, reference_model.reference_mean,
+                                                reference_model.reference_std)
+    # A moving discriminator score cannot select comparable checkpoints.
+    best_metric = "loss" if reference_model is not None and not adversary else denoising_metric
     output.mkdir(parents=True, exist_ok=True)
     provenance = {
         "format": CHECKPOINT_FORMAT, "space": args.space,
@@ -342,7 +325,11 @@ def run(args, model_config, training):
 
     command_loss = codec.command_loss if model_config.variant == "D" else None
     decoded_loss = None
-    if reference_model is not None:
+    if adversary:
+        provenance["motion_discriminator"] = adversary.config
+        decoded_loss = partial(execution_loss, codec=codec, surrogate=reference_model, adversary=adversary,
+                               options=dict(reference_metadata, time_min=.5, time_max=1.))
+    elif reference_model is not None:
         decoded_loss = partial(decoded_execution_loss, codec=codec, reference_model=reference_model,
                                yaw_weight=args.reference_yaw_weight, max_samples=args.reference_max_samples,
                                penalize_incomplete=reference_metadata["penalize_incomplete"])
@@ -406,6 +393,8 @@ def run(args, model_config, training):
             log.write(json.dumps(row, allow_nan=False) + "\n")
             log.flush()
             payload = dict(provenance, step=step, model_state=ema.module.state_dict(), val=metrics)
+            if adversary:
+                payload.update(adversary.checkpoint())
             if "v2" in by_source:
                 payload["val_by_source"] = by_source
             if not args.best_only:
@@ -421,6 +410,8 @@ def run(args, model_config, training):
         progress = tqdm(range(1, steps + 1), unit="step")
         for step in progress:
             optimizer.zero_grad(set_to_none=True)
+            if adversary:
+                adversary.begin(step)
             lr = optimizer.param_groups[0]["lr"]
             if args.phase_learning_rate is not None:
                 phase_lr = optimizer.param_groups[1]["lr"]
@@ -429,10 +420,13 @@ def run(args, model_config, training):
             reference_weight = args.reference_loss_weight * ramp
             for _ in range(args.accumulate):
                 loss, terms = batch_loss(model, next(batches), train_noise, training["cfg_dropout"], reference_weight)
-                (loss / args.accumulate).backward()
+                ((loss + terms.get("discriminator", 0.)) / args.accumulate).backward()
                 for name, value in {"loss": loss, **terms}.items():
                     totals[name] = totals.get(name, value.detach().new_zeros(())) + value.detach() / args.accumulate
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            if adversary:
+                totals["adversarial_ramp"] = loss.new_tensor(adversary.ramp)
+                totals["discriminator_grad_norm"] = adversary.step()
             optimizer.step()
             schedule.step()
             ema.update_parameters(model)
@@ -505,7 +499,9 @@ def parse_args(argv=None):
     integer_keys = ("steps", "batch_size", "stats_clips", "val_clips", "val_every")
     for key in integer_keys:
         parser.add_argument("--" + key.replace("_", "-"), type=int)
+    add_discriminator_args(parser)
     args = parser.parse_args(argv)
+    validate_discriminator_args(parser, args)
     try:
         validate_vae_paths(args.space, args.vae_checkpoint, args.vae_config)
         defaults = json.loads(default_config.read_text())
