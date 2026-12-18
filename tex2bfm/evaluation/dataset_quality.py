@@ -78,12 +78,21 @@ def v2_options(args, runs, horizon):
                 max_steps=args.v2_split_max_steps or next(iter(limits), horizon))
 
 
+def load_clip(dataset, index, split, rng, plan=None, source=None, error=None):
+    record = dataset[int(index)]
+    if len(record["qpos"]) != dataset.records[int(index)].z_length + 1:
+        raise ValueError(f"{record['record_id']}: expected a complete motion")
+    return Clip(split, record, int(rng.integers(2**32)), plan, source, error)
+
+
 def select_clips(args, runs, schema, horizon, fps):
-    needs_plan = any(mode != "full" for mode in args.modes)
-    annotated_only = needs_plan and args.phase_source == "manifest"
+    needs_plan = args.balanced_phases or any(mode != "full" for mode in args.modes)
+    annotated_only = args.balanced_phases or (needs_plan and args.phase_source == "manifest")
     if args.manifest:
         train, val = open_datasets(args.manifest, horizon)
         info = dict(manifest=str(args.manifest.resolve()))
+        if args.balanced_phases:
+            info["unannotated_candidates"] = {}
     else:
         from tex2bfm.models.latent_diffusion.dataset_v2 import open_dataset_v2
 
@@ -104,6 +113,12 @@ def select_clips(args, runs, schema, horizon, fps):
             counts[split] = len(indices)
             if args.n > len(indices):
                 raise ValueError(f"Requested {args.n} distinct {split} clips, only {len(indices)} eligible")
+            if args.balanced_phases:
+                plain = [i for i, record in enumerate(dataset.records)
+                         if record.z_length <= horizon and not annotations.get(record.record_id)]
+                info["unannotated_candidates"][split] = len(plain)
+                if args.n > len(plain):
+                    raise ValueError(f"Requested {args.n} unannotated {split} clips, only {len(plain)} eligible")
             rng = np.random.default_rng(stream)
             selected = 0
             rejected[split] = 0
@@ -127,15 +142,16 @@ def select_clips(args, runs, schema, horizon, fps):
                 if multi_only and not (plan and plan.boundaries):
                     rejected[split] += 1
                     continue
-                record = dataset[int(i)]
-                if len(record["qpos"]) != item.z_length + 1:
-                    raise ValueError(f"{item.record_id}: expected a complete motion")
-                clips.append(Clip(split, record, int(rng.integers(2**32)), plan, source, error))
+                clips.append(load_clip(dataset, i, split, rng, plan, source, error))
                 selected += 1
                 if selected == args.n:
                     break
             if selected != args.n:
                 raise ValueError(f"Only {selected} multi-phase clips in {split}, requested {args.n}")
+            if args.balanced_phases:
+                # Sample the extra group last to preserve the original manifest clips and seeds.
+                for i in rng.choice(plain, args.n, replace=False):
+                    clips.append(load_clip(dataset, i, split, rng, source="unannotated"))
     return clips, dict(info, candidates=counts, rejected_single_or_invalid=rejected)
 
 
@@ -259,6 +275,8 @@ def summarize(rows):
         subsets = ["all"] if row["mode"] == "full" else []
         if row["multi"]:
             subsets.extend(("multi", row["phase_source"]))
+        elif row["phase_source"] == "unannotated":
+            subsets.append("unannotated")
         for subset in subsets:
             key = row["split"], row["model"], subset, row["mode"]
             groups.setdefault(key, []).append(row["scores"])
@@ -277,10 +295,10 @@ def print_report(summary):
     def number(x):
         return f"{x:.4f}" if x is not None else "—"
 
-    print("split  subset mode       clips  z_rmse  r_rmse  rollout_loss  coverage  model")
+    print("split  subset      mode       clips  z_rmse  r_rmse  rollout_loss  coverage  model")
     for row in summary:
-        if row["subset"] in ("all", "multi"):
-            print(f"{row['split']:6} {row['subset']:6} {row['mode']:10} {row['clips']:5} "
+        if row["subset"] in ("all", "multi", "unannotated"):
+            print(f"{row['split']:6} {row['subset']:11} {row['mode']:10} {row['clips']:5} "
                   f"{number(row['z_rmse']):>7} {number(row['r_rmse']):>7} {row['rollout_loss']:13.4f} "
                   f"{row['coverage']:9.3f}  {row['model']}")
 
@@ -310,8 +328,9 @@ def run(args):
         ))
         write_json(output / "clips.json", [clip.describe(fps) for clip in clips])
         for split in ("train", "val"):
-            count = sum(clip.multi for clip in clips if clip.split == split)
-            print(f"{split} · {args.n} clips · {count} multi-phase", flush=True)
+            group = [clip for clip in clips if clip.split == split]
+            count = sum(clip.multi for clip in group)
+            print(f"{split} · {len(group)} clips · {count} multi-phase", flush=True)
         inputs = prepare_text(clips, runs, args)
         rows = []
         with (output / "results.jsonl").open("x", encoding="utf-8") as file:
@@ -343,7 +362,10 @@ def main(argv=None):
     parser.add_argument("--env-seed", type=int, default=42)
     parser.add_argument("--inference-steps", type=int, default=50)
     parser.add_argument("--modes", nargs="+", choices=("full", "composed", "mix"), default=["full", "composed", "mix"])
-    parser.add_argument("--multi-only", action="store_true", help="Draw until N multi-phase clips per split")
+    sampling = parser.add_mutually_exclusive_group()
+    sampling.add_argument("--multi-only", action="store_true", help="Draw until N multi-phase clips per split")
+    sampling.add_argument("--balanced-phases", action="store_true",
+                          help="Per split, sample N multi-phase and N unannotated manifest clips without a planner")
     parser.add_argument("--phase-source", choices=("auto", "manifest", "planner"), default="auto",
                         help="auto uses manifest phases where available, then a planner for other clips")
     parser.add_argument("--planner-model", default=DEFAULT_PLANNER)
@@ -365,6 +387,10 @@ def main(argv=None):
         parser.error("--v2-split-max-steps must be positive")
     if args.multi_only and args.modes == ["full"]:
         parser.error("--multi-only needs composed or mix mode")
+    if args.balanced_phases:
+        if not args.manifest or args.phase_source == "planner" or "full" not in args.modes:
+            parser.error("--balanced-phases requires --manifest and full mode, without --phase-source planner")
+        args.phase_source = "manifest"
     if args.v2_dataset and args.phase_source == "manifest":
         parser.error("DATASET_V2 has no manifest phases. Use --phase-source planner or auto")
     if args.output_root.exists() and (not args.output_root.is_dir() or any(args.output_root.iterdir())):

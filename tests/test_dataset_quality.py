@@ -90,6 +90,7 @@ class DatasetQualityTests(unittest.TestCase):
 
         annotations = {r.record_id: [(0, 2, "Up."), (2, 5, "Walk.")] for r in rows}
         args = SimpleNamespace(manifest=Path("data"), phase_source="auto", seed=3, n=1, multi_only=False,
+                               balanced_phases=False,
                                modes=["full", "composed", "mix"], planner_device="cpu")
         with (patch.object(quality, "open_datasets", return_value=tuple(map(Dataset, rows))),
               patch.object(quality, "phase_captions", return_value=annotations),
@@ -101,6 +102,49 @@ class DatasetQualityTests(unittest.TestCase):
             self.assertEqual(clip.captions("composed"), ["Up. Then Walk."])
             self.assertEqual(clip.captions("mix"), ["Full.", "Up.", "Walk."])
             self.assertEqual(clip.plan.boundaries, (2,))
+
+    def test_balanced_manifest_preserves_multi_group_and_samples_unannotated_without_planner(self):
+        class Dataset:
+            def __init__(self, split):
+                self.records = [SimpleNamespace(z_length=5, record_id=f"{split}{i}") for i in range(7)]
+
+            def __getitem__(self, index):
+                return dict(record_id=self.records[index].record_id, text="Full.", qpos=np.zeros((6, 1)), z_length=5)
+
+            def close(self):
+                pass
+
+        datasets = Dataset("train"), Dataset("val")
+        annotations = {}
+        for dataset in datasets:
+            for record in dataset.records[:3]:
+                annotations[record.record_id] = [(0, 2, "Up."), (2, 5, "Walk.")]
+            annotations[dataset.records[3].record_id] = [(0, 5, "Walk.")]
+        args = SimpleNamespace(manifest=Path("data"), phase_source="manifest", seed=3, n=2, multi_only=False,
+                               balanced_phases=False, modes=["full", "composed", "mix"], planner_device="cpu")
+        with (patch.object(quality, "open_datasets", return_value=datasets),
+              patch.object(quality, "phase_captions", return_value=annotations),
+              patch.object(quality, "load_planner") as load):
+            baseline, _ = quality.select_clips(args, [], None, 10, 30)
+            args.balanced_phases = True
+            clips, _ = quality.select_clips(args, [], None, 10, 30)
+            args.n = 3
+            annotations["train4"] = [(0, 5, "Walk.")]
+            with self.assertRaisesRegex(ValueError, "unannotated train"):
+                quality.select_clips(args, [], None, 10, 30)
+        load.assert_not_called()
+        self.assertEqual([(c.record["record_id"], c.seed) for c in clips if c.multi],
+                         [(c.record["record_id"], c.seed) for c in baseline])
+        self.assertEqual(len({c.record["record_id"] for c in clips}), 8)
+        rows = [dict(split=c.split, model="a", mode=mode, multi=c.multi, phase_source=c.source,
+                     scores=dict(r_rmse=1)) for c in clips for mode in args.modes if c.captions(mode)]
+        self.assertEqual(len(rows), 16)
+        summary = {(r["split"], r["subset"], r["mode"]): r["clips"] for r in quality.summarize(rows)}
+        for split in ("train", "val"):
+            self.assertEqual(summary[split, "unannotated", "full"], 2)
+            self.assertEqual(summary[split, "all", "full"], 4)
+            for mode in args.modes:
+                self.assertEqual(summary[split, "multi", mode], 2)
 
     def test_v2_cli_uses_shared_seeds_disjoint_sources_and_complete_clips(self):
         from humenv import HumEnv
