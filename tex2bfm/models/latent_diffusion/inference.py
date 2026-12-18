@@ -85,21 +85,20 @@ def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_o
     if token_encoder is not None:
         parser.add_argument("--qwen-model", help="Qwen snapshot matching the cached training tokens")
     parser.add_argument("--disable-plan", action="store_true")
+    phases = parser.add_mutually_exclusive_group()
+    phases.add_argument("--mix", action="store_true",
+                        help="Plan the prompt with a local instruction LLM and mix predictions over time")
+    phases.add_argument("--mix-plan", type=Path, help="Use a JSON motion plan in seconds for Temporal Mix")
+    parser.add_argument("--planner-model",
+                        help=f"Local instruct snapshot or HF model for --mix (default {DEFAULT_PLANNER})")
+    parser.add_argument("--planner-device", help="Defaults to the text device or the generation device")
+    parser.add_argument("--video", action="store_true", help="Render the executed motion next to the NPZ")
     if diffusion_options:
-        phases = parser.add_mutually_exclusive_group()
         phases.add_argument("--phase-prompts", nargs=2, metavar=("FIRST", "SECOND"),
                             help="Ordered local prompts for a learned phase checkpoint")
-        phases.add_argument("--mix", action="store_true",
-                            help="Plan the prompt with a local instruction LLM and mix DDIM predictions")
-        phases.add_argument("--mix-plan", type=Path, help="Use a JSON motion plan in seconds for temporal DDIM")
-        parser.add_argument("--planner-model",
-                            help=f"Local instruct snapshot or HF model for --mix (default {DEFAULT_PLANNER})")
-        parser.add_argument("--planner-device", help="Defaults to the text device or the generation device")
-        parser.add_argument("--video", action="store_true", help="Render the executed motion next to the NPZ")
         parser.add_argument("--adapter-checkpoint", type=Path, help="Apply an execution adapter after DDIM")
     else:
-        parser.set_defaults(phase_prompts=None, adapter_checkpoint=None, mix=False, mix_plan=None,
-                            planner_model=None, planner_device=None, video=False)
+        parser.set_defaults(phase_prompts=None, adapter_checkpoint=None)
     args = parser.parse_args(argv)
 
     if args.output.exists() or args.output.suffix != ".npz":
@@ -165,10 +164,12 @@ def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_o
         print(plan_json, flush=True)
     codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, device, space=space)
     encoder = OnlineTextEncoder(**options)
-    embedding = encoder([args.prompt])["vtxt"].to(torch.bfloat16)
+    captions = plan.captions(args.prompt) if plan else [args.prompt]
+    vectors = encoder(captions)["vtxt"].to(torch.bfloat16)
+    embedding = vectors[:1]
     phase_text = phase_boundaries = None
     if plan and plan.boundaries:
-        phase_text = encoder(list(plan.texts))["vtxt"].to(torch.bfloat16)[None]
+        phase_text = vectors[None, 1:]
         phase_boundaries = torch.tensor([plan.boundaries], device=device)
     phase_vectors = None
     if args.phase_prompts:
@@ -177,7 +178,7 @@ def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_o
         else:
             phase_vectors = encoder(args.phase_prompts)["vtxt"].to(torch.bfloat16)[None]
     del encoder
-    tokens = token_encoder(args, payload) if token_encoder is not None else {}
+    tokens = token_encoder(args, payload, captions) if token_encoder is not None else {}
     arrays = generate(model, codec, embedding, args.horizon, steps=args.inference_steps,
                       guidance=args.cfg, seed=args.seed, disable_plan=args.disable_plan, adapter=adapter,
                       phase_vectors=phase_vectors, phase_text=phase_text, phase_boundaries=phase_boundaries, **tokens)

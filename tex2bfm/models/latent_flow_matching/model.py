@@ -6,7 +6,7 @@ from typing import ClassVar
 
 import torch
 
-from tex2bfm.models.latent_diffusion.model import LatentMotionBackbone, clip_mean, interval_frames
+from tex2bfm.models.latent_diffusion.model import LatentMotionBackbone, clip_mean, interval_frames, mix_predictions
 
 
 CHECKPOINT_FORMAT = "latent_flow_matching_v1"
@@ -89,8 +89,13 @@ class LatentFlowMatching(LatentMotionBackbone):
         return total, losses
 
     @torch.no_grad()
-    def sample(self, text, lengths, *, steps=50, guidance=1., generator=None, disable_plan=False, **text_options):
-        """Integrate the guided velocity field from t=0 to t=1 with Euler steps."""
+    def sample(self, text, lengths, *, steps=50, guidance=1., generator=None, disable_plan=False,
+               phase_text=None, phase_boundaries=None, **text_options):
+        """Integrate velocities with Euler, optionally mixing [batch, phases, dim] captions.
+
+        Boundaries are in frames. Qwen tokens and masks follow the full batch, then
+        one batch per phase, padded to the same token length.
+        """
         if text.ndim != 2 or text.shape[1] != self.text_dim:
             raise ValueError(f"Expected a batch of {self.text_dim}-dimensional text vectors")
         if (lengths.ndim != 1 or len(lengths) != len(text) or not len(lengths)
@@ -108,17 +113,21 @@ class LatentFlowMatching(LatentMotionBackbone):
         state = torch.randn((len(text), tokens, self.latent_dim), device=text.device, generator=generator)
         state = state.masked_fill(~mask, 0)
         guided = guidance > 1
-        condition, context = self.text_condition(text, guided=guided, **text_options)
-        horizons = lengths.repeat(2) if guided else lengths
+        captions, transitions = self.mix_inputs(text, lengths, tokens, guidance, phase_text, phase_boundaries)
+        condition, context = self.text_condition(captions, guided=guided, **text_options)
+        copies = len(condition) // len(text)
+        horizons = lengths.repeat(copies) if copies > 1 else lengths
 
         def predict(time):
-            inputs = torch.cat((state, state)) if guided else state
+            inputs = state.repeat(copies, 1, 1) if copies > 1 else state
             times = inputs.new_full((len(inputs),), time)
             return self(inputs, times, condition, horizons, disable_plan=disable_plan, context=context)
 
         for step in range(steps):
             velocity, _ = predict(step / steps)
-            if guided:
+            if transitions is not None:
+                velocity = mix_predictions(velocity, transitions)
+            elif guided:
                 uncond, cond = velocity.chunk(2)
                 velocity = uncond + guidance * (cond - uncond)
             state = state + velocity / steps
@@ -126,7 +135,10 @@ class LatentFlowMatching(LatentMotionBackbone):
         root = root_cond = root_uncond = None
         if self.root_head is not None:
             _, root = predict(1.)
-            if guided:
+            if transitions is not None:
+                # As in DDIM, report only the full-prompt head on the shared state.
+                root = root_cond = root[:len(text)]
+            elif guided:
                 root_uncond, root_cond = root.chunk(2)
                 root = root_uncond + guidance * (root_cond - root_uncond)
             else:

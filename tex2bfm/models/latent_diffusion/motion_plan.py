@@ -1,4 +1,4 @@
-"""Turn a motion request into ordered local captions and DDIM transition boundaries."""
+"""Turn a motion request into ordered local captions and Temporal Mix boundaries."""
 
 from dataclasses import dataclass
 import json
@@ -36,6 +36,10 @@ class MotionPlan:
     texts: tuple[str, ...]
     boundaries: tuple[int, ...]
     horizon: int
+
+    def captions(self, prompt):
+        """A single phase uses ordinary sampling with only the original prompt."""
+        return [prompt, *self.texts] if self.boundaries else [prompt]
 
     def as_dict(self, fps):
         edges = (0, *self.boundaries, self.horizon)

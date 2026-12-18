@@ -157,6 +157,30 @@ class LatentMotionBackbone(nn.Module):
             -math.log(10000) * torch.arange(width // 2, dtype=torch.float32) / (width // 2)
         ), persistent=False)
 
+    def mix_inputs(self, text, lengths, tokens, guidance, phase_text, phase_boundaries):
+        """Stack the full batch followed by each phase batch and compute shared time masks."""
+        if phase_text is None:
+            if phase_boundaries is not None:
+                raise ValueError("Temporal boundaries require phase_text")
+            return text, None
+        if (guidance != 1 or phase_text.ndim != 3 or phase_text.shape[0] != len(text)
+                or phase_text.shape[1] < 2 or phase_text.shape[2] != self.text_dim):
+            raise ValueError("Temporal Mix requires CFG 1 and at least two phase vectors per caption")
+        count = phase_text.shape[1]
+        if phase_boundaries is None:
+            fractions = torch.arange(1, count, device=text.device) / count
+            phase_boundaries = lengths[:, None] * fractions
+        else:
+            phase_boundaries = phase_boundaries.to(text)
+            if (phase_boundaries.shape != (len(text), count - 1)
+                    or not (phase_boundaries > 0).all()
+                    or not (phase_boundaries < lengths[:, None]).all()
+                    or not (phase_boundaries.diff(dim=1) > 0).all()):
+                raise ValueError("Expected strictly increasing phase boundaries inside each motion")
+        frames = interval_frames(lengths, tokens, self.compression)
+        captions = torch.cat((text, *phase_text.to(text).unbind(1)))
+        return captions, phase_transitions(frames, phase_boundaries, self.compression)
+
     def phase_features(self, vectors, spans, tokens):
         """Average local conditions and phase progress over each token's frame interval."""
         starts = torch.arange(tokens, device=spans.device)[None, :, None] * self.compression
@@ -298,10 +322,9 @@ class LatentDiffusion(LatentMotionBackbone):
         lengths = lengths.to(text.device)
         tokens = math.ceil(int(lengths.max()) / self.compression)
         noisy = torch.randn((len(text), tokens, self.latent_dim), device=text.device, generator=generator)
-        condition = self.text_projection(text)
+        captions, transitions = self.mix_inputs(text, lengths, tokens, guidance, phase_text, phase_boundaries)
+        condition = self.text_projection(captions)
         guided = guidance > 1
-        if phase_boundaries is not None and phase_text is None:
-            raise ValueError("Temporal boundaries require phase_text")
         local_condition = None
         if phase_vectors is not None:
             if (not self.config.phase_conditioning or phase_text is not None
@@ -312,30 +335,9 @@ class LatentDiffusion(LatentMotionBackbone):
             local_condition = self.phase_features(phase_vectors.to(text), spans, tokens)
             if guided:
                 local_condition = torch.cat((torch.zeros_like(local_condition), local_condition))
-        copies = 1
         if guided:
             condition = torch.cat((self.null_text.expand_as(condition), condition))
-            copies = 2
-        if phase_text is not None:
-            if (guided or phase_text.ndim != 3 or phase_text.shape[0] != len(text)
-                    or phase_text.shape[1] < 2 or phase_text.shape[2] != self.text_dim):
-                raise ValueError("Temporal DDIM requires CFG 1 and at least two phase vectors per caption")
-            count = phase_text.shape[1]
-            if phase_boundaries is None:
-                fractions = torch.arange(1, count, device=text.device) / count
-                phase_boundaries = lengths[:, None] * fractions
-            else:
-                phase_boundaries = phase_boundaries.to(text)
-                if (phase_boundaries.shape != (len(text), count - 1)
-                        or not (phase_boundaries > 0).all()
-                        or not (phase_boundaries < lengths[:, None]).all()
-                        or not (phase_boundaries.diff(dim=1) > 0).all()):
-                    raise ValueError("Expected strictly increasing phase boundaries inside each motion")
-            local = [self.text_projection(phase) for phase in phase_text.to(text).unbind(1)]
-            condition = torch.cat([condition, *local])
-            copies = count + 1
-            frames = interval_frames(lengths, tokens, self.compression)
-            transitions = phase_transitions(frames, phase_boundaries, self.compression)
+        copies = len(condition) // len(text)
         horizons = lengths.repeat(copies) if copies > 1 else lengths
         # Include the terminal step to alpha=1, including for a one-step sample.
         times = torch.linspace(len(self.alpha_bar) - 1, -1, steps + 1, dtype=torch.float64).round().long().tolist()

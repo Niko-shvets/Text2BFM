@@ -17,11 +17,11 @@ def load_model(checkpoint, device):
     return model.to(device).eval().requires_grad_(False), payload
 
 
-def encode_tokens(args, payload):
+def encode_tokens(args, payload, captions):
     encoder = OnlineTextEncoder(global_encoder="qwen", conditioning="qwen_tokens",
                                 qwen_model=args.qwen_model or payload["qwen_model"],
                                 qwen_device=args.text_device or args.device, local_files_only=True)
-    features = encoder([args.prompt])
+    features = encoder(captions)
     return dict(text_tokens=features["ctxt_qwen"], text_mask=features["ctxt_mask"])
 
 
