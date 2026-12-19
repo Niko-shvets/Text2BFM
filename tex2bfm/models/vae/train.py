@@ -19,6 +19,8 @@ import random
 
 import numpy as np
 
+from tex2bfm.models.motion_discriminator import AdversarialTraining, add_discriminator_args, validate_discriminator_args
+from tex2bfm.models.motion_discriminator import command_execution
 from tex2bfm.data.transitions import collate_online, reencode_batch
 
 PARTS = ("vae", "text_adapter", "sem_loss", "vtxt_loss")
@@ -125,10 +127,25 @@ def run(args):
     if vae_cfg.input_width is not None and vae_cfg.input_width != fb.cfg.archi.z_dim:
         raise ValueError("VAE input_width differs from new FB z_dim")
     fb_signature = file_sha256(fb_path / "model.safetensors")
+    adversary = reference_collator = motion_objective = None
+    if args.reference_model:
+        from tex2bfm.models.rollout_surrogate.checkpoint import load_reference_model
+
+        surrogate, reference_collator, reference_info = load_reference_model(
+            args.reference_model, 30., fb, device,
+            dict(fb_weights=fb_signature, fb_config=file_sha256(fb_path / "config.json")),
+        )
+        adversary = AdversarialTraining.create(args, surrogate.schema, surrogate.reference_mean, surrogate.reference_std)
+
+        def motion_objective(z_rec, z_gt, mask, batch):
+            return command_execution(fb.project_z(z_rec.float()), z_gt, mask, batch, surrogate=surrogate,
+                                     adversary=adversary, max_samples=args.reference_max_samples)
+
+    collate = reference_collator.generator_batch if reference_collator else collate_online
     loader_options = dict(
         num_workers=train_cfg.num_workers, pin_memory=device.type == "cuda",
         persistent_workers=train_cfg.num_workers > 0,
-        collate_fn=partial(collate_online, max_len=train_cfg.max_seq_length, compression=compression),
+        collate_fn=partial(collate, max_len=train_cfg.max_seq_length, compression=compression),
     )
     v2_metadata = None
     v2_val = None
@@ -137,7 +154,9 @@ def run(args):
         from tex2bfm.data.shards import GroupLengthBatchSampler, MixedBatchSampler
 
         source = args.cache_manifest.expanduser().resolve()
-        train_data, val_data, _ = open_generator_datasets(source, train_cfg.max_seq_length + 1)
+        train_data, val_data, physical = open_generator_datasets(source, train_cfg.max_seq_length + 1)
+        if adversary and not any(record.shard in physical for record in train_data.records):
+            raise ValueError("Motion discrimination needs training clips with qpos and qvel")
         train_tasks = [record.record_id for record in train_data.records]
         validation_tasks = [record.record_id for record in val_data.records]
         bones_size = train_cfg.batch_size - v2_size
@@ -157,7 +176,7 @@ def run(args):
                 train_data.close()
             v2_train, v2_val, skipped = open_semantic_dataset_v2(
                 v2_path, train_cfg.max_seq_length, obs_dim=fb.cfg.obs_dim, ctxt_dim=ctxt_dim, vtxt_dim=vtxt_dim,
-                val_ratio=args.v2_val_ratio, split_seed=args.v2_split_seed,
+                val_ratio=args.v2_val_ratio, split_seed=args.v2_split_seed, physical=bool(adversary),
             )
             v2_sampler = GroupLengthBatchSampler(v2_train, batch_size=v2_size, seed=args.seed + 1,
                                                  epoch_size=steps * v2_size)
@@ -175,8 +194,10 @@ def run(args):
         from tex2bfm.data.hdf5_sampling import FixedSubsetMotionDataset, TrainMotionDataset
 
         source = args.dataset.expanduser().resolve()
-        buffer = TextMotionBuffer(files=str(source),
-            keys=["observation", "ctxt_qwen", "vtxt", "mask_qwen", "is_amass", "group", "text"])
+        keys = ["observation", "ctxt_qwen", "vtxt", "mask_qwen", "is_amass", "group", "text"]
+        if adversary:
+            keys.extend(("qpos", "qvel"))
+        buffer = TextMotionBuffer(files=str(source), keys=keys)
         train_indices, val_indices = split_indices(
             buffer.storage, args.val_ratio, args.split_seed, amass_only=not args.all_sources,
         )
@@ -184,7 +205,8 @@ def run(args):
         if len(set(names)) != len(names):
             raise ValueError("Dataset task_name values must be unique")
         for i in np.concatenate([train_indices, val_indices]):
-            for key in ("observation", "ctxt_qwen", "vtxt"):
+            required = ("observation", "ctxt_qwen", "vtxt") + (("qpos", "qvel") if adversary else ())
+            for key in required:
                 if key not in buffer.storage[i]:
                     raise ValueError(f"Missing {key} in {names[i]}")
         train_tasks = [names[i] for i in train_indices]
@@ -229,6 +251,9 @@ def run(args):
         validation="posterior mean, no augmentation", best_metric="recon", actor_loss_weight=0.1)
     if args.cache_manifest is not None:
         metadata.update(split_source="manifest", cache_manifest_sha256=file_sha256(source))
+    if adversary:
+        metadata.update(motion_discriminator=adversary.config, reference_model=reference_info,
+                        reference_max_samples=args.reference_max_samples)
     if v2_metadata is not None:
         metadata["dataset_v2"] = v2_metadata
     if args.best_only:
@@ -250,6 +275,8 @@ def run(args):
         payload = dict(step=step, model_state=state, optimizer_state=optimizer.state_dict(),
             scheduler_state=scheduler.state_dict(), scaler_state=scaler.state_dict(), best_val_recon=best,
             vae_config=asdict(vae_cfg), train_config=asdict(train_cfg), fb_sha256=fb_signature)
+        if adversary:
+            payload.update(adversary.checkpoint())
         temporary = output / (name + ".tmp")
         torch.save(payload, temporary)
         temporary.replace(output / name)
@@ -306,15 +333,21 @@ def run(args):
         for step in progress:
             batch = first_batch if step == 1 else reencode_batch(next(iterator), fb, str(device), args.fb_batch_size)
             optimizer.zero_grad(set_to_none=True)
+            if adversary:
+                adversary.begin(step)
             with autocast():
                 loss, stats = base._compute_phase1_loss(model, batch, train_cfg, str(device),
-                    **weights(step-1), apply_augment=bool(train_cfg.aug_enabled), mask_latent_losses=True)
+                    **weights(step-1), apply_augment=bool(train_cfg.aug_enabled), mask_latent_losses=True,
+                    motion_objective=motion_objective)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite training loss at step {step}")
-            scaler.scale(loss).backward()
+            scaler.scale(loss + stats.get("discriminator", 0.)).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), float(train_cfg.grad_clip_norm or float("inf")),
                                           error_if_nonfinite=True)
+            if adversary:
+                stats["discriminator_grad_norm"] = adversary.step(scaler)
+                stats = {key: value.detach() if torch.is_tensor(value) else value for key, value in stats.items()}
             scaler.step(optimizer)
             scaler.update()
             scheduler.step()
@@ -334,6 +367,8 @@ def run(args):
                 save(f"ckpt_step_{step:09d}.pt", step)
         if not args.best_only:
             save("last.pt", steps)
+    if reference_collator:
+        reference_collator.close()
     if v2_val is not None:
         v2_train.close()
         v2_val.close()
@@ -372,7 +407,15 @@ def main(argv=None):
     parser.add_argument("--val-ratio", type=float, default=.1)
     parser.add_argument("--all-sources", action="store_true",
                         help="Use every source in both splits of a standalone --dataset")
+    parser.add_argument("--reference-model", type=Path)
+    parser.add_argument("--reference-max-samples", type=int, default=8)
+    add_discriminator_args(parser)
     args = parser.parse_args(argv)
+    validate_discriminator_args(parser, args)
+    if args.reference_max_samples < 1:
+        parser.error("--reference-max-samples must be positive")
+    if args.reference_model and not (args.adversarial_weight or args.feature_matching_weight):
+        parser.error("Enable adversarial or feature matching loss with --reference-model")
     if args.mode == "finetune" and (not args.init_checkpoint or not args.vae_config):
         parser.error("finetune requires --init-checkpoint and the saved --vae-config")
     if args.mode == "scratch" and args.init_checkpoint:

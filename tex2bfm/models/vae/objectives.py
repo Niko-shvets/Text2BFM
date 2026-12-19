@@ -372,6 +372,7 @@ def _compute_phase1_loss(
     apply_augment: bool = False,
     deterministic_reconstruction: bool = False,
     mask_latent_losses: bool = False,
+    motion_objective=None,
 ):
     sem_weight = float(train_cfg.sem_weight if sem_weight is None else sem_weight)
     vtxt_weight = float(train_cfg.vtxt_weight if vtxt_weight is None else vtxt_weight)
@@ -480,4 +481,8 @@ def _compute_phase1_loss(
         "sem_weight": sem_weight,
         "vtxt_weight": vtxt_weight,
     }
+    if motion_objective is not None:
+        extra, terms = motion_objective(z_rec, z_gt, z_mask, batch)
+        total_loss = total_loss + extra
+        stats.update(terms, loss=total_loss.detach())
     return total_loss, stats

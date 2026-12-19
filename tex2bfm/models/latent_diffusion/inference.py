@@ -85,6 +85,7 @@ def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_o
     if token_encoder is not None:
         parser.add_argument("--qwen-model", help="Qwen snapshot matching the cached training tokens")
     parser.add_argument("--disable-plan", action="store_true")
+    parser.add_argument("--corrector-checkpoint", type=Path, help="Closed-loop flow_corrector trained with plan inputs")
     phases = parser.add_mutually_exclusive_group()
     phases.add_argument("--mix", action="store_true",
                         help="Plan the prompt with a local instruction LLM and mix predictions over time")
@@ -101,6 +102,8 @@ def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_o
         parser.set_defaults(phase_prompts=None, adapter_checkpoint=None)
     args = parser.parse_args(argv)
 
+    if args.corrector_checkpoint and (args.mix or args.mix_plan or args.disable_plan):
+        parser.error("Correction requires one active pelvis plan without Temporal Mix")
     if args.output.exists() or args.output.suffix != ".npz":
         parser.error("--output must be a new .npz file")
     video_path = args.output.with_suffix(".mp4")
@@ -144,6 +147,16 @@ def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_o
         parser.error(str(error))
     if hashes != payload["codec_hashes"]:
         parser.error("Codec weights and configs must match the generator checkpoint")
+    if args.corrector_checkpoint:
+        from tex2bfm.models.flow_corrector.inference import execute_prediction
+        from tex2bfm.models.flow_corrector.model import load_model as load_corrector
+        from tex2bfm.artifacts import file_sha256
+
+        corrector, info = load_corrector(args.corrector_checkpoint, device, codec_hashes=hashes, schema=payload["schema"])
+        if corrector.config.conditioning != "plan" or info["fps"] != fps or model.root_head is None:
+            parser.error("Correction needs plan conditioning, matching FPS and a generator with a pelvis head")
+        if info["flow_sha256"] and info["flow_sha256"] != file_sha256(args.checkpoint):
+            parser.error("This corrector was trained with a different Flow checkpoint")
     adapter = load_adapter(args.adapter_checkpoint, args.checkpoint, model) if args.adapter_checkpoint else None
     options = dict(payload["text"]["encoder"])
     for key in ("llm2vec_base", "llm2vec_adapter"):
@@ -192,8 +205,12 @@ def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_o
             raise ValueError("HumEnv schema differs from the generator checkpoint")
         env.reset(seed=args.env_seed)
         initial = {key: getattr(env.unwrapped.data, key).copy() for key in ("qpos", "qvel")}
-        trace, status = execute_contexts(env, codec.fb, arrays["z"], initial, device, args.env_seed,
-                                         stop_on_invalid=True)
+        if args.corrector_checkpoint:
+            trace, status = execute_prediction(corrector, env, codec.fb, arrays, initial, args.env_seed)
+            arrays["corrector_sha256"] = file_sha256(args.corrector_checkpoint)
+        else:
+            trace, status = execute_contexts(env, codec.fb, arrays["z"], initial, device, args.env_seed,
+                                             stop_on_invalid=True)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("xb") as file:
             np.savez_compressed(file, **arrays, **trace, fps=fps, prompt=args.prompt,
