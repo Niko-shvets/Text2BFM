@@ -12,6 +12,7 @@ import time
 
 import numpy as np
 import torch
+from tqdm.auto import tqdm
 
 from tex2bfm.artifacts import file_sha256
 from tex2bfm.evaluation.compare import write_json
@@ -50,7 +51,7 @@ def validation_indices(dataset, args):
 
 def fit_stats(model, train, indices):
     """Normalization is fixed before sampling the first episode."""
-    samples = [train[i] for i in indices]
+    samples = [train[i] for i in tqdm(indices, desc="Fitting normalization", unit="clip", leave=False)]
     obs = np.concatenate([r["observation"] for r in samples]).astype(np.float64)
     vel = np.concatenate([r["qvel"] for r in samples]).astype(np.float64)
     if not np.isfinite(obs).all() or not np.isfinite(vel).all():
@@ -64,9 +65,13 @@ def validate(model, evaluator, refs, velocity_std, seed, extractor, *, baseline=
     model.eval()
     size = len(evaluator.envs)
     rows = []
-    for first in range(0, len(refs), size):
-        rows.extend(rollout(model, evaluator, refs[first:first + size], velocity_std,
-                            seed=seed, baseline=baseline, extractor=extractor))
+    label = "Baseline" if baseline else "Validation"
+    with tqdm(total=len(refs), desc=label, unit="clip", leave=False, dynamic_ncols=True) as progress:
+        for first in range(0, len(refs), size):
+            batch = refs[first:first + size]
+            rows.extend(rollout(model, evaluator, batch, velocity_std,
+                                seed=seed, baseline=baseline, extractor=extractor))
+            progress.update(len(batch))
     metrics = {}
     for key in rows[0]:
         if key == "record_id":
@@ -108,8 +113,11 @@ def train_corrector(args, train, val, codec, schema, evaluator, extractor, hashe
 
     selected = validation_indices(val, args)
     refs = []
-    for first in range(0, len(selected), args.num_envs):
-        refs.extend(prepare(val, selected[first:first + args.num_envs], args.seed + first))
+    with tqdm(total=len(selected), desc="Preparing validation", unit="clip", leave=False) as progress:
+        for first in range(0, len(selected), args.num_envs):
+            batch_indices = selected[first:first + args.num_envs]
+            refs.extend(prepare(val, batch_indices, args.seed + first))
+            progress.update(len(batch_indices))
     metadata = dict(
         format=CHECKPOINT_FORMAT, space=args.space, model_config=asdict(config), codec_hashes=hashes,
         schema=schema.to_dict(), fps=30, command_window=args.command_window, best_metric="rollout_loss",
@@ -147,15 +155,16 @@ def train_corrector(args, train, val, codec, schema, evaluator, extractor, hashe
                 writer.writeheader()
             writer.writerow(summary)
             val_log.flush()
-            print(f"Step {step} · val rollout_loss {scores['rollout_loss']:.5f} · "
-                  f"completed {scores['completed']:.1%}", flush=True)
+            tqdm.write(f"Step {step} · val rollout_loss {scores['rollout_loss']:.5f} · "
+                       f"completed {scores['completed']:.1%}")
             return scores
 
         baseline = evaluate(0, 0)
         print(json.dumps(dict(step=0, baseline=baseline), allow_nan=False), file=log, flush=True)
         best = math.inf
         transitions = 0
-        for step in range(1, args.steps + 1):
+        progress = tqdm(range(1, args.steps + 1), desc="PPO", unit="step", dynamic_ncols=True)
+        for step in progress:
             started = time.monotonic()
             batch_indices = rng.integers(len(train), size=args.num_envs)
             targets = prepare(train, batch_indices, args.seed + len(selected) + step)
@@ -166,6 +175,8 @@ def train_corrector(args, train, val, codec, schema, evaluator, extractor, hashe
             del batch
             transitions += metrics["transitions"]
             metrics["transitions_per_second"] = metrics["transitions"] / (time.monotonic() - started)
+            progress.set_postfix_str(f"reward={metrics['reward']:.3f}, KL={metrics['approx_kl']:.4f}, "
+                                     f"{metrics['transitions_per_second']:.0f} transitions/s", refresh=False)
             row = dict(step=step, transitions=transitions, train=metrics)
             if step % args.val_every == 0 or step == args.steps:
                 scores = row["val"] = evaluate(step, transitions, baseline)
