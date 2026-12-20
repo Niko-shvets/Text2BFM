@@ -206,7 +206,7 @@ def main(argv=None, *, model_loader=load_model, description=__doc__, diffusion_o
         env.reset(seed=args.env_seed)
         initial = {key: getattr(env.unwrapped.data, key).copy() for key in ("qpos", "qvel")}
         if args.corrector_checkpoint:
-            trace, status = execute_prediction(corrector, env, codec.fb, arrays, initial, args.env_seed)
+            trace, status = execute_prediction(corrector, env, codec.fb, arrays, initial, args.env_seed, codec=codec)
             arrays["corrector_sha256"] = file_sha256(args.corrector_checkpoint)
         else:
             trace, status = execute_contexts(env, codec.fb, arrays["z"], initial, device, args.env_seed,

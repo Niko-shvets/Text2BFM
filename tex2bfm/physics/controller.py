@@ -45,16 +45,17 @@ def proprio(observation):
     return value
 
 
-def execute_contexts(env, fb, contexts, initial_state, device, seed, *, stop_on_invalid=False, feedback=None):
+def execute_contexts(env, fb, contexts, initial_state, device, seed, *, stop_on_invalid=False,
+                     feedback=None, action_fn=None):
     """One reset, one action per context, feedback from actual simulator states."""
     return execute_context_batch(
         [env], fb, np.asarray(contexts)[None], initial_state, device, seed,
-        stop_on_invalid=stop_on_invalid, feedback=feedback,
+        stop_on_invalid=stop_on_invalid, feedback=feedback, action_fn=action_fn,
     )[0]
 
 
 def execute_context_batch(envs, fb, contexts, initial_state, device, seed, *,
-                          stop_on_invalid=False, step_pool=None, feedback=None):
+                          stop_on_invalid=False, step_pool=None, feedback=None, action_fn=None):
     """Advance independent simulations, batching FB inference at each control step."""
     import torch
 
@@ -87,7 +88,8 @@ def execute_context_batch(envs, fb, contexts, initial_state, device, seed, *,
             z = torch.as_tensor(contexts[active, frame], dtype=torch.float32, device=device)
             if feedback is not None:
                 z = feedback(frame, active, obs, z)
-            actions = fb.act(obs=obs, z=z, mean=True).detach().cpu().numpy()
+            actions = fb.act(obs=obs, z=z, mean=True) if action_fn is None else action_fn(frame, active, obs, z)
+            actions = actions.detach().cpu().numpy()
             if len(active) == 1:
                 actions = actions.reshape(1, -1)
             if actions.ndim != 2 or len(actions) != len(active):

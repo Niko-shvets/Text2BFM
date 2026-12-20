@@ -61,4 +61,6 @@ class FrozenFlow:
             steps = frames[i].cpu().numpy()
             nodes = np.r_[0, steps[steps > 0].cumsum()]
             result.append(dict(z=z[i, :size], root_frames=nodes, root_xy_yaw=path[i, :len(nodes)]))
+            if self.codec.vae is not None:
+                result[-1]["m"] = sample.latent[i, :len(nodes)-1].cpu().numpy()
         return result

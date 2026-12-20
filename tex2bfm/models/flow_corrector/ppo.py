@@ -17,16 +17,27 @@ def advantages(rewards, values, valid, gamma, gae_lambda):
     return gae[valid], (gae + values)[valid]
 
 
-def update(model, optimizer, batch, *, epochs, minibatch, clip, gamma, gae_lambda):
-    """Use the sampled residual, before FB projection, for both likelihoods."""
+def update(model, optimizer, batch, *, epochs, minibatch, clip, gamma, gae_lambda, target_kl=None):
+    """Likelihoods refer to raw policy samples before projection, clipping or decoding."""
     inputs, actions, log_probs, rewards, values, valid = batch
-    adv, returns = advantages(rewards, values, valid, gamma, gae_lambda)
+    # Each nonterminal decision spans stride frames, already discounted within the block.
+    adv, returns = advantages(rewards, values, valid, gamma ** model.config.stride, gae_lambda)
     if len(adv) > 1:
         adv = (adv - adv.mean()) / adv.std(unbiased=False).clamp_min(1e-6)
-    totals = torch.zeros(4, device=adv.device)
+    totals = torch.zeros(5, device=adv.device)
+    with torch.no_grad():
+        old_mean = model(**inputs)[0].mean
+    seen = updates = 0
+    stopped = False
     for _ in range(epochs):
         for idx in torch.randperm(len(adv), device=adv.device).split(minibatch):
             dist, value = model(**{name: tensor[idx] for name, tensor in inputs.items()})
+            # Exact Gaussian KL over policy coordinates, shared fixed variance.
+            with torch.no_grad():
+                exact = .5 * ((dist.mean - old_mean[idx]) / model.config.action_std).square().sum(-1).mean()
+                if target_kl is not None and updates and exact.item() > target_kl:
+                    stopped = True
+                    break
             log_ratio = dist.log_prob(actions[idx]) - log_probs[idx]
             ratio = log_ratio.exp()
             policy = -torch.minimum(ratio * adv[idx], ratio.clamp(1 - clip, 1 + clip) * adv[idx]).mean()
@@ -39,6 +50,14 @@ def update(model, optimizer, batch, *, epochs, minibatch, clip, gamma, gae_lambd
             with torch.no_grad():
                 kl = (ratio - 1 - log_ratio).mean()
                 clipped = ((ratio - 1).abs() > clip).float().mean()
-                totals += torch.stack((policy, critic, kl, clipped)) * len(idx)
-    return dict(zip(("policy", "value_loss", "approx_kl", "clip_fraction"),
-                    (totals / (epochs * len(adv))).tolist()))
+                totals += torch.stack((policy, critic, kl, clipped, exact)) * len(idx)
+                seen += len(idx)
+                updates += 1
+        if stopped:
+            break
+    stats = dict(zip(("policy", "value_loss", "approx_kl", "clip_fraction", "kl_before_update"),
+                     (totals / seen).tolist()))
+    with torch.no_grad():
+        final = model(**inputs)[0].mean
+        kl = .5 * ((final - old_mean) / model.config.action_std).square().sum(-1).mean()
+    return dict(stats, final_kl=kl.item(), optimizer_steps=updates, kl_stopped=stopped)

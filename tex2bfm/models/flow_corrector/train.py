@@ -49,7 +49,8 @@ def validation_indices(dataset, args):
     return selected
 
 
-def fit_stats(model, train, indices):
+@torch.no_grad()
+def fit_stats(model, train, indices, codec):
     """Normalization is fixed before sampling the first episode."""
     samples = [train[i] for i in tqdm(indices, desc="Fitting normalization", unit="clip", leave=False)]
     obs = np.concatenate([r["observation"] for r in samples]).astype(np.float64)
@@ -58,6 +59,17 @@ def fit_stats(model, train, indices):
         raise ValueError("Non-finite states in normalization clips")
     model.obs_mean.copy_(torch.from_numpy(obs.mean(0)))
     model.obs_std.copy_(torch.from_numpy(obs.std(0).clip(min=.05)))
+    if model.config.rank:
+        # Estimate principal directions of pointwise Z using only training data.
+        # Avoid fitting on duplicated padding or on the validation trajectories.
+        frames = np.concatenate([r["observation"][1:] for r in samples])
+        indices = np.linspace(0, len(frames) - 1, min(len(frames), 32768), dtype=int)
+        next_obs = torch.as_tensor(frames[indices], device=codec.device, dtype=torch.float32)
+        z = torch.cat([codec.fb.goal_inference(next_obs=x) for x in next_obs.split(1024)])
+        centered = z.double().cpu()
+        centered -= centered.mean(0)
+        _, vectors = torch.linalg.eigh(centered.T @ centered)
+        model.projection.weight.copy_(vectors[:, -model.config.rank:].flip(1))
     return vel.std(0).clip(min=.5)
 
 
@@ -87,7 +99,11 @@ def train_corrector(args, train, val, codec, schema, evaluator, extractor, hashe
     torch.manual_seed(args.seed)
     config = CorrectorConfig(codec.fb.cfg.obs_dim, codec.fb.cfg.archi.z_dim, args.width,
                              args.future_frames, args.conditioning, not args.disable_root_feedback,
-                             args.action_std, args.max_mean)
+                             args.action_std, args.max_mean, correction_space=args.correction_space,
+                             rank=args.z_rank,
+                             action_dim=codec.fb.cfg.action_dim if args.correction_space == "action" else 0,
+                             m_dim=codec.latent_dim if args.correction_space == "m" else 0,
+                             stride=codec.compression if args.correction_space == "m" else 1)
     model = FlowCorrector(config).to(device)
     flow = FrozenFlow(args, codec, schema, hashes, train, val) if args.flow_checkpoint else None
     if args.init_checkpoint:
@@ -103,7 +119,7 @@ def train_corrector(args, train, val, codec, schema, evaluator, extractor, hashe
     if args.init_checkpoint:
         velocity_std = np.array(parent["velocity_std"])
     else:
-        velocity_std = fit_stats(model, train, indices)
+        velocity_std = fit_stats(model, train, indices, codec)
 
     def prepare(dataset, indices, seed):
         records = [dataset[i] for i in indices]
@@ -169,13 +185,15 @@ def train_corrector(args, train, val, codec, schema, evaluator, extractor, hashe
             batch_indices = rng.integers(len(train), size=args.num_envs)
             targets = prepare(train, batch_indices, args.seed + len(selected) + step)
             model.train()
-            batch, metrics = rollout(model, evaluator, targets, velocity_std, seed=args.env_seed, sample=True)
+            batch, metrics = rollout(model, evaluator, targets, velocity_std, seed=args.env_seed, sample=True,
+                                     gamma=args.gamma)
             metrics.update(update(model, optimizer, batch, epochs=args.epochs, minibatch=args.minibatch,
-                                  clip=args.clip, gamma=args.gamma, gae_lambda=args.gae_lambda))
+                                  clip=args.clip, gamma=args.gamma, gae_lambda=args.gae_lambda,
+                                  target_kl=args.target_kl))
             del batch
             transitions += metrics["transitions"]
             metrics["transitions_per_second"] = metrics["transitions"] / (time.monotonic() - started)
-            progress.set_postfix_str(f"reward={metrics['reward']:.3f}, KL={metrics['approx_kl']:.4f}, "
+            progress.set_postfix_str(f"reward={metrics['reward']:.3f}, KL={metrics['final_kl']:.4f}, "
                                      f"{metrics['transitions_per_second']:.0f} transitions/s", refresh=False)
             row = dict(step=step, transitions=transitions, train=metrics)
             if step % args.val_every == 0 or step == args.steps:
@@ -215,6 +233,11 @@ def main(argv=None):
     for name in ("cache-manifest", "fb-source", "output-root"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--space", choices=("z", "m"), default="z", help="Direct commands or VAE reconstruction")
+    parser.add_argument("--correction-space", choices=("z", "action", "m"), default="z",
+                        help="Apply residuals to decoded Z, FB actions or VAE tokens")
+    parser.add_argument("--z-rank", type=int, default=0,
+                        help="PPO dimension for Z correction in a train-set PCA basis (0 for full Z)")
+    parser.add_argument("--target-kl", type=float, help="Stop further PPO minibatches above this Gaussian KL")
     parser.add_argument("--conditioning", choices=("plan", "reference"), default="plan",
                         help="Use commands and pelvis plan, or full target observations for mocap tracking")
     parser.add_argument("--flow-checkpoint", type=Path, help="Frozen Flow Matching or Flow Cross with a pelvis head")
@@ -249,6 +272,12 @@ def main(argv=None):
     parser.add_argument("--gamma", type=float, default=.99)
     parser.add_argument("--gae-lambda", type=float, default=.95)
     args = parser.parse_args(argv)
+    if args.correction_space == "m" and args.space != "m":
+        parser.error("--correction-space m requires --space m and a VAE")
+    if args.z_rank < 0 or (args.z_rank and args.correction_space != "z"):
+        parser.error("--z-rank must be nonnegative and applies only to --correction-space z")
+    if args.target_kl is not None and not (math.isfinite(args.target_kl) and args.target_kl > 0):
+        parser.error("--target-kl must be finite and positive")
     try:
         validate_vae_paths(args.space, args.vae_checkpoint, args.vae_config)
     except ValueError as exc:

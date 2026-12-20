@@ -1,4 +1,4 @@
-"""Residual policy in FB command space. Both raw and VAE commands use the same actor."""
+"""Gaussian residuals in Z, low-rank Z coordinates, actuator space or VAE tokens."""
 
 from dataclasses import dataclass
 import math
@@ -22,8 +22,21 @@ class CorrectorConfig:
     root_feedback: bool = True
     action_std: float = .05
     max_mean: float = .25
+    correction_space: str = "z"
+    rank: int = 0
+    action_dim: int = 0
+    m_dim: int = 0
+    stride: int = 1
 
     def __post_init__(self):
+        if self.correction_space not in ("z", "action", "m"):
+            raise ValueError("Unknown correction space")
+        if not 0 <= self.rank <= self.z_dim or (self.rank and self.correction_space != "z"):
+            raise ValueError("Z rank must fit the FB command width")
+        if (self.action_dim > 0) != (self.correction_space == "action"):
+            raise ValueError("Action correction requires the actuator dimension")
+        if (self.m_dim > 0) != (self.correction_space == "m") or self.stride < 1 or (not self.m_dim and self.stride != 1):
+            raise ValueError("Token correction requires VAE dimensions and stride")
         if self.conditioning not in ("plan", "reference"):
             raise ValueError("Expected plan or reference conditioning")
         if min(self.obs_dim, self.z_dim, self.width) < 1 or self.future_frames < 0:
@@ -40,7 +53,7 @@ class FlowCorrector(nn.Module):
         self.config = c = config
         self.register_buffer("obs_mean", torch.zeros(c.obs_dim))
         self.register_buffer("obs_std", torch.ones(c.obs_dim))
-        inputs = c.obs_dim + 2 * c.z_dim + ROOT_DIM
+        inputs = c.obs_dim + 2 * c.z_dim + ROOT_DIM + c.m_dim
         self.frame_dim = c.z_dim if c.conditioning == "plan" else c.obs_dim
         if c.conditioning == "reference":
             inputs += c.obs_dim
@@ -53,15 +66,22 @@ class FlowCorrector(nn.Module):
             nn.Linear(inputs, c.width), nn.LayerNorm(c.width), nn.SiLU(),
             nn.Linear(c.width, c.width), nn.SiLU(),
         )
-        self.actor = nn.Linear(c.width, c.z_dim)
+        self.actor = nn.Linear(c.width, c.rank or c.action_dim or c.m_dim or c.z_dim)
+        if c.rank:
+            # Fit once on train commands. PPO likelihoods live in the same basis
+            # throughout collection and optimization, including warm starts.
+            self.projection = nn.Linear(c.rank, c.z_dim, bias=False).requires_grad_(False)
+            nn.init.orthogonal_(self.projection.weight)
         self.critic = nn.Linear(c.width, 1)
         nn.init.zeros_(self.actor.weight)
         nn.init.zeros_(self.actor.bias)
 
-    def forward(self, obs, target, root, base, previous, future, mask):
+    def forward(self, obs, target, root, base, previous, future, mask, token=None):
         c = self.config
         live = ((obs - self.obs_mean) / self.obs_std).clamp(-10, 10)
         parts = [live, root if c.root_feedback else torch.zeros_like(root), base, previous]
+        if c.m_dim:
+            parts.append(token)
         if c.conditioning == "reference":
             parts.append(((target - obs) / self.obs_std).clamp(-10, 10))
         if c.future_frames:

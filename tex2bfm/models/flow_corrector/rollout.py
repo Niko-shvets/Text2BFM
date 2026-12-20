@@ -118,48 +118,116 @@ def corrected_command(fb, base, delta):
     return torch.where((delta == 0).all(-1, keepdim=True), base, fb.project_z(base + delta))
 
 
+class PolicyController:
+    """Per-rollout state shared by PPO, validation and live execution."""
+
+    def __init__(self, model, fb, plans, env, *, codec=None, baseline=False):
+        self.model, self.fb, self.plans = model, fb, plans
+        self.codec, self.baseline = codec, baseline
+        c = model.config
+        self.stride = c.stride if not baseline else 1
+        self.previous = plans[0].base.new_zeros(len(plans), c.z_dim)
+        if c.action_dim:
+            space = env.action_space
+            if space.shape != (c.action_dim,):
+                raise ValueError("HumEnv action width differs from the corrector")
+            self.low, self.high = (self.previous.new_tensor(a) for a in (space.low, space.high))
+        if c.m_dim and not baseline:
+            if codec is None or codec.vae is None or codec.compression != c.stride or codec.latent_dim != c.m_dim:
+                raise ValueError("M correction requires the matching VAE codec")
+            for p in plans:
+                shape = (math.ceil(len(p.base) / c.stride), c.m_dim)
+                if p.tokens is None or p.tokens.shape != shape or not torch.isfinite(p.tokens).all():
+                    raise ValueError(f"Expected finite m tokens of shape {shape}")
+            self.tokens = [p.tokens.clone() for p in plans]
+            self.decoded = [p.base for p in plans]
+
+    def _decode(self, active, block, delta):
+        # The decoder can see neighbouring tokens. Keep all earlier edits,
+        # leave future tokens untouched and commit only this block's frames.
+        for j, i in enumerate(active):
+            self.tokens[i][block] += delta[j]
+        lengths = [len(self.plans[i].base) for i in active]
+        tokens = torch.nn.utils.rnn.pad_sequence([self.tokens[i] for i in active], batch_first=True)
+        decoded = self.codec.decode(tokens, lengths)
+        for j, i in enumerate(active):
+            plan = self.plans[i]
+            self.decoded[i] = torch.where((self.tokens[i] == plan.tokens).all(), plan.base,
+                                          decoded[j, :lengths[j]])
+
+    @torch.no_grad()
+    def step(self, t, active, obs, xy, yaw, *, sample=False):
+        """One simulator frame. Only decision frames produce PPO samples."""
+        c = self.model.config
+        plans = [self.plans[i] for i in active]
+        decision = None
+        if not self.baseline and t % self.stride == 0:
+            inputs = policy_inputs(plans, t, xy, yaw, obs, self.previous[active], c.future_frames)
+            block = t // self.stride
+            if c.m_dim:
+                inputs["token"] = torch.stack([p.tokens[block] for p in plans])
+            dist, value = self.model(**inputs)
+            delta = dist.sample() if sample else dist.mean
+            if sample:
+                decision = (inputs, delta, dist.log_prob(delta), value, dist.mean)
+            if c.m_dim:
+                self._decode(active, block, delta)
+
+        if self.baseline or c.action_dim:
+            command = torch.stack([p.base[t] for p in plans])
+        elif c.m_dim:
+            command = torch.stack([self.decoded[i][t] for i in active])
+        else:
+            dz = self.model.projection(delta) if c.rank else delta
+            command = corrected_command(self.fb, inputs["base"], dz)
+        actions = self.fb.act(obs=obs, z=command, mean=True)
+        if c.action_dim and not self.baseline:
+            actions = (actions + delta).clamp(self.low, self.high)
+        self.previous[active] = command
+        return actions, command, decision
+
+
 @torch.no_grad()
-def rollout(model, evaluator, references, velocity_std, *, seed, sample=False, baseline=False, extractor=None):
-    """Collect complete episodes. Rows in the PPO buffer follow valid.nonzero() order."""
-    if not references or len(references) > len(evaluator.envs) or (baseline and sample):
+def rollout(model, evaluator, references, velocity_std, *, seed, sample=False, baseline=False,
+            extractor=None, gamma=.99, return_episodes=False):
+    """Time-major PPO rows follow valid.nonzero(). M decisions span multiple frames."""
+    if not references or len(references) > len(evaluator.envs) or (sample and (baseline or return_episodes)):
         raise ValueError("Expected one environment per clip and a trainable policy for sampling")
     episodes = [Episode(env, ref, evaluator, seed) for env, ref in zip(evaluator.envs, references)]
-    fb, device = evaluator.agent, evaluator.device
+    device = evaluator.device
+    controller = PolicyController(model, evaluator.agent, [r.plan for r in references], evaluator.envs[0],
+                                  codec=references[0].codec, baseline=baseline)
+    stride = controller.stride
     active = list(range(len(episodes)))
-    previous = torch.zeros(len(episodes), model.config.z_dim, device=device)
     horizon = max(r.length for r in references)
-    values = torch.zeros(horizon, len(episodes), device=device)
+    values = torch.zeros(math.ceil(horizon / stride), len(episodes), device=device)
     valid = np.zeros(values.shape, dtype=bool)
     rewards = np.zeros(values.shape, dtype=np.float32)
+    penalties = np.zeros(len(episodes))
     buffers, totals = defaultdict(list), defaultdict(float)
+    frames, total_reward = 0, 0.
     for t in range(horizon):
         if not active:
             break
         current = [episodes[i] for i in active]
-        inputs = policy_inputs(
-            [e.ref.plan for e in current], t, [e.data.xpos[evaluator.body_ids[0], :2] for e in current],
-            [e.yaw for e in current], torch.as_tensor(np.stack([e.obs for e in current]), device=device),
-            previous[active], model.config.future_frames,
-        )
-        base = inputs["base"]
-        if baseline:
-            command = base
-        else:
-            dist, value = model(**inputs)
-            delta = dist.sample() if sample else dist.mean
-            command = corrected_command(fb, base, delta)
-        actions = fb.act(obs=inputs["obs"], z=command, mean=True).cpu().numpy()
+        obs = torch.as_tensor(np.stack([e.obs for e in current]), device=device)
+        actions, _, decision = controller.step(
+            t, active, obs, [e.data.xpos[evaluator.body_ids[0], :2] for e in current],
+            [e.yaw for e in current], sample=sample)
+        actions = actions.cpu().numpy()
         if not np.isfinite(actions).all():
             raise FloatingPointError("Non-finite FB actions")
-        previous[active] = command
-        if sample:
-            values[t, active] = value
-            valid[t, active] = True
+        block, offset = divmod(t, stride)
+        if decision is not None:
+            inputs, delta, log_probs, value, mean = decision
+            values[block, active] = value
+            valid[block, active] = True
             for key, tensor in inputs.items():
                 buffers[key].append(tensor)
             buffers["delta"].append(delta)
-            buffers["log_prob"].append(dist.log_prob(delta))
-            correction = delta.square().mean(-1).cpu().numpy()
+            buffers["log_prob"].append(log_probs)
+            buffers["mean"].append(mean)
+            penalties[active] = delta.square().mean(-1).cpu().numpy()
 
         remaining = []
         for j, i in enumerate(active):
@@ -169,24 +237,30 @@ def rollout(model, evaluator, references, velocity_std, *, seed, sample=False, b
                 remaining.append(i)
             if sample:
                 if episode.failed or (done and t + 1 < episode.ref.length):
-                    rewards[t, i] = -1.
+                    reward = -1.
                 else:
-                    terms["correction"] = correction[j]
-                    rewards[t, i] = (.35 * terms["pose"] + .25 * terms["root"] + .2 * terms["heading"]
-                                     + .2 * terms["velocity"] - .1 * terms["slip"] - .05 * terms["change"]
-                                     - .5 * terms["correction"])
+                    terms["correction"] = penalties[i]
+                    reward = (.35 * terms["pose"] + .25 * terms["root"] + .2 * terms["heading"]
+                              + .2 * terms["velocity"] - .1 * terms["slip"] - .05 * terms["change"]
+                              - .5 * terms["correction"])
                     for name, val in terms.items():
                         totals[name] += val
+                rewards[block, i] += gamma ** offset * reward
+                total_reward += reward
+                frames += 1
         active = remaining
 
+    if return_episodes:
+        return episodes
     if not sample:
         return [e.score(extractor) for e in episodes]
     tensors = {key: torch.cat(parts) for key, parts in buffers.items()}
-    delta, log_probs = tensors.pop("delta"), tensors.pop("log_prob")
+    delta, log_probs, mean = tensors.pop("delta"), tensors.pop("log_prob"), tensors.pop("mean")
     batch = (tensors, delta, log_probs, torch.as_tensor(rewards, device=device), values,
              torch.as_tensor(valid, device=device))
-    stats = {key: float(value / len(delta)) for key, value in totals.items()}
-    stats.update(reward=float(rewards[valid].mean()), transitions=len(delta),
+    stats = {key: float(value / frames) for key, value in totals.items()}
+    stats.update(reward=total_reward / frames, transitions=frames, decisions=len(delta),
+                 mean_delta_rms=mean.square().mean().sqrt().item(),
                  completed=sum(len(e.qpos) == e.ref.length + 1 for e in episodes),
                  numerical_failures=sum(e.failed for e in episodes))
     return batch, stats
