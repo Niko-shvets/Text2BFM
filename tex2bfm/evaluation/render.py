@@ -20,8 +20,8 @@ def decode_transitions(builder, reference, initial_qpos, initial_qvel):
     return qpos, qvel
 
 
-def render_comparison(builder, tracks, *, stride=2, width=384, height=320):
-    """Render qpos playbacks with one camera and one time line across panels."""
+def render_comparison(builder, tracks, *, stride=2, width=384, height=320, follow_each=False):
+    """Render synchronized playbacks, following the first track or each pelvis separately."""
     from PIL import Image, ImageDraw
 
     if not tracks or stride < 1:
@@ -44,6 +44,8 @@ def render_comparison(builder, tracks, *, stride=2, width=384, height=320):
             labels = ImageDraw.Draw(image)
             for column, (name, (qpos, qvel)) in enumerate(tracks.items()):
                 index = min(t, len(qpos) - 1)
+                if follow_each:
+                    camera.lookat[:2] = qpos[index, root:root + 2]
                 data.qpos[:], data.qvel[:] = qpos[index], qvel[index]
                 mujoco.mj_forward(model, data)
                 renderer.update_scene(data, camera=camera)

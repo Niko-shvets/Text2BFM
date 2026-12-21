@@ -161,8 +161,25 @@ class Generator(LatentFlowMatching):
                             decoded_loss=plan_loss if self.config.stage == "plan" else None,
                             control_lengths=batch["lengths"], count=batch["latent"].shape[1])
 
-    def sample(self, text, lengths, *, inputs, steps=50, guidance=1., generator=None):
+    def sample(self, text, lengths, *, inputs, steps=50, guidance=1., generator=None, temporal_mix=False):
         lengths = lengths.to(self.latent_mean.device)
         count = (int(lengths.max()) + self.compression - 1) // self.compression
+        phases = boundaries = None
+        control_lengths = lengths
+        if temporal_mix:
+            spans = inputs["spans"].to(lengths.device)
+            phases = inputs["events"]
+            if (spans.shape != (*phases.shape[:2], 2) or phases.shape[1] < 2
+                    or (spans[:, 0, 0] != 0).any() or (spans[:, -1, 1] != lengths).any()
+                    or (spans[:, 1:, 0] != spans[:, :-1, 1]).any()):
+                raise ValueError("Temporal Mix requires consecutive events covering the clip")
+            boundaries = spans[:, :-1, 1]
+            # The base sampler stacks full captions, then one batch per phase.
+            # Share the start, timeline and P across branches. Qwen already encodes each caption.
+            copies = 1 + phases.shape[1]
+            control_lengths = lengths.repeat(copies)
+            inputs = {k: v if k in ("ctxt_qwen", "ctxt_mask") else torch.cat([v] * copies)
+                      for k, v in inputs.items()}
         return super().sample(text, lengths, steps=steps, guidance=guidance, generator=generator,
-                              inputs=inputs, count=count, control_lengths=lengths)
+                              phase_text=phases, phase_boundaries=boundaries,
+                              inputs=inputs, count=count, control_lengths=control_lengths)
