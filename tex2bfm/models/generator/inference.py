@@ -73,30 +73,35 @@ def encode_prompts(args, meta, prompts, start):
         qwen = OnlineTextEncoder(global_encoder="qwen", conditioning="qwen_tokens", local_files_only=True,
                                  qwen_device=args.text_device or args.device,
                                  qwen_model=args.qwen_model or meta["qwen_model"])
-    encoded = {}
-    for prompt, events in prompts.items():
-        inputs = dict(start=torch.as_tensor(start, dtype=torch.float32)[None],
-                      events=torch.stack([vectors[e["text"]] for e in events])[None],
-                      spans=torch.tensor([[[e["start"], e["end"]] for e in events]]),
-                      goals=torch.tensor([[[e["goals"].get(k, 0.) for k in GOALS] for e in events]]),
-                      goal_mask=torch.tensor([[[k in e["goals"] for k in GOALS] for e in events]]))
-        if qwen is not None:
-            tokens = qwen([prompt])
-            inputs.update(ctxt_qwen=tokens["ctxt_qwen"], ctxt_mask=tokens["ctxt_mask"])
-        encoded[prompt] = vectors[prompt][None], inputs
-    return encoded
+    return {prompt: prompt_inputs(prompt, events, start, vectors, qwen)
+            for prompt, events in prompts.items()}
+
+
+def prompt_inputs(prompt, events, start, vectors, qwen=None, *, temporal_mix=False):
+    """Build G controls from shared LLM2Vec vectors and an optional resident Qwen encoder."""
+    inputs = dict(start=torch.as_tensor(start, dtype=torch.float32)[None],
+                  events=torch.stack([vectors[e["text"]] for e in events])[None],
+                  spans=torch.tensor([[[e["start"], e["end"]] for e in events]]),
+                  goals=torch.tensor([[[e["goals"].get(k, 0.) for k in GOALS] for e in events]]),
+                  goal_mask=torch.tensor([[[k in e["goals"] for k in GOALS] for e in events]]))
+    if qwen is not None:
+        captions = [prompt] + ([e["text"] for e in events] if temporal_mix else [])
+        tokens = qwen(captions)
+        inputs.update(ctxt_qwen=tokens["ctxt_qwen"], ctxt_mask=tokens["ctxt_mask"])
+    return vectors[prompt][None], inputs
 
 
 @torch.inference_mode()
 def generate(motion, codec, text, inputs, horizon, *, planner=None, plan=None, seed=12345,
-             plan_seed=12346, steps=50, plan_steps=20, cfg=1.):
+             plan_seed=12346, steps=50, plan_steps=20, cfg=1., temporal_mix=False):
     if planner is not None and plan is not None:
         raise ValueError("Choose one source of kinematic conditions")
     lengths = torch.tensor([horizon], device=text.device)
     arrays = {}
     if planner is not None:
         random = torch.Generator(device=text.device).manual_seed(plan_seed)
-        plan = planner.sample(text, lengths, inputs=inputs, steps=plan_steps, guidance=cfg, generator=random).latent[0]
+        plan = planner.sample(text, lengths, inputs=inputs, steps=plan_steps, guidance=cfg,
+                              generator=random, temporal_mix=temporal_mix).latent[0]
         plan[:, -4:].clamp_(0, 1)
     if plan is not None:
         plan = torch.as_tensor(plan, device=text.device, dtype=torch.float32)
@@ -105,7 +110,8 @@ def generate(motion, codec, text, inputs, horizon, *, planner=None, plan=None, s
         inputs = dict(inputs, plan=plan[None], plan_mask=torch.ones_like(plan[None], dtype=torch.bool))
         arrays["plan"] = plan.cpu().numpy()
     random = torch.Generator(device=text.device).manual_seed(seed)
-    sample = motion.sample(text, lengths, inputs=inputs, steps=steps, guidance=cfg, generator=random)
+    sample = motion.sample(text, lengths, inputs=inputs, steps=steps, guidance=cfg,
+                           generator=random, temporal_mix=temporal_mix)
     z = codec.decode(sample.latent, [horizon])
     frames = interval_frames(lengths, sample.latent.shape[1], motion.compression)
     arrays.update(m=sample.latent[0].cpu().numpy(), z=z[0].cpu().numpy(),
@@ -116,23 +122,31 @@ def generate(motion, codec, text, inputs, horizon, *, planner=None, plan=None, s
     return arrays
 
 
-def load_system(args):
-    motion, meta = load_model(args.checkpoint, args.device)
-    if motion.config.stage != "motion" or not 1 <= args.horizon <= motion.config.max_steps:
+def load_pair(checkpoint, plan_checkpoint, device, hashes, *, horizon=1, external_plan=False):
+    """Check compatibility before loading a shared motion codec."""
+    motion, meta = load_model(checkpoint, device)
+    if motion.config.stage != "motion" or not 1 <= horizon <= motion.config.max_steps:
         raise ValueError("Expected a motion checkpoint and valid horizon")
-    if args.qwen_model and motion.config.encoder == "llm2vec":
-        raise ValueError("The llm2vec checkpoint does not use Qwen")
-    if meta["codec_hashes"] != codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config):
+    if meta["codec_hashes"] != hashes:
         raise ValueError("FB and VAE must match the motion checkpoint")
-    planner = None
-    if (args.plan or args.plan_checkpoint) and meta["training"]["without_plan"]:
+    planner = other = None
+    if (external_plan or plan_checkpoint) and meta["training"]["without_plan"]:
         raise ValueError("This motion generator was trained without a plan")
-    if args.plan_checkpoint:
-        planner, other = load_model(args.plan_checkpoint, args.device)
+    if plan_checkpoint:
+        planner, other = load_model(plan_checkpoint, device)
         if (planner.config.stage != "plan" or planner.config.encoder != motion.config.encoder
                 or other["schema"] != meta["schema"] or other["text"]["sources"] != meta["text"]["sources"]
-                or other.get("qwen_model") != meta.get("qwen_model") or planner.config.max_steps < args.horizon):
+                or other.get("qwen_model") != meta.get("qwen_model") or planner.config.max_steps < horizon):
             raise ValueError("Incompatible plan and motion checkpoints")
+    return motion, meta, planner, other
+
+
+def load_system(args):
+    hashes = codec_hashes(args.fb_source, args.vae_checkpoint, args.vae_config)
+    motion, meta, planner, _ = load_pair(args.checkpoint, args.plan_checkpoint, args.device, hashes,
+                                         horizon=args.horizon, external_plan=args.plan is not None)
+    if args.qwen_model and motion.config.encoder == "llm2vec":
+        raise ValueError("The llm2vec checkpoint does not use Qwen")
     codec = load_codec(args.fb_source, args.vae_checkpoint, args.vae_config, torch.device(args.device))
     return motion, meta, planner, codec
 
