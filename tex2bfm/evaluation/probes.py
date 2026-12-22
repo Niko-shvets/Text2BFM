@@ -185,6 +185,27 @@ def first_held(mask, fps, seconds=0.2):
     return int(valid[0]) if len(valid) else None
 
 
+def locomotion_velocity(longitudinal, fps):
+    import numpy as np
+
+    window = max(1, min(len(longitudinal) - 1, round(0.35 * fps)))
+    velocity = np.zeros(len(longitudinal))
+    velocity[window:] = (longitudinal[window:] - longitudinal[:-window]) * fps / window
+    return velocity
+
+
+def basic_events(longitudinal, velocity, heading, wrist_height, fps):
+    """First sustained frame, shared by planned and executed motion."""
+    return dict(
+        walk_forward=first_held(velocity >= 0.25, fps) if longitudinal[-1] >= 0.35 else None,
+        walk_backward=first_held(velocity <= -0.25, fps) if longitudinal[-1] <= -0.35 else None,
+        turn_left=first_held(heading >= 30, fps) if heading[-1] >= 30 else None,
+        turn_right=first_held(heading <= -30, fps) if heading[-1] <= -30 else None,
+        raise_left=first_held(wrist_height[:, 0] >= 0.02, fps),
+        raise_right=first_held(wrist_height[:, 1] >= 0.02, fps),
+    )
+
+
 def motion_metrics(evaluator, extractor, trace, heading):
     """Return numerical motion diagnostics and event times for the HumEnv body."""
     import numpy as np
@@ -221,9 +242,7 @@ def motion_metrics(evaluator, extractor, trace, heading):
         body_accel_rms_mps2=float(np.sqrt(np.mean(np.diff(world, n=2, axis=0) ** 2)) * fps ** 2)
         if len(world) >= 3 else None,
     )
-    window = max(1, min(len(root) - 1, round(0.35 * fps)))
-    velocity = np.zeros(len(root))
-    velocity[window:] = (longitudinal[window:] - longitudinal[:-window]) * fps / window
+    velocity = locomotion_velocity(longitudinal, fps)
     bend = first_held(height_drop >= 0.14, fps)
     lift, carry = None, None
     if bend is not None:
@@ -239,15 +258,8 @@ def motion_metrics(evaluator, extractor, trace, heading):
             after_lift = np.arange(len(root)) > lift
             if longitudinal[-1] - longitudinal[lift] >= 0.35:
                 carry = first_held(after_lift & holding_pose & (velocity >= 0.22), fps, seconds=0.35)
-    events = dict(
-        walk_forward=first_held(velocity >= 0.25, fps) if longitudinal[-1] >= 0.35 else None,
-        walk_backward=first_held(velocity <= -0.25, fps) if longitudinal[-1] <= -0.35 else None,
-        turn_left=first_held(heading >= 30, fps) if heading[-1] >= 30 else None,
-        turn_right=first_held(heading <= -30, fps) if heading[-1] <= -30 else None,
-        raise_left=first_held(wrist_height[:, 0] >= 0.02, fps),
-        raise_right=first_held(wrist_height[:, 1] >= 0.02, fps),
-        bend=bend, lift=lift, carry=carry,
-    )
+    events = basic_events(longitudinal, velocity, heading, wrist_height, fps)
+    events.update(bend=bend, lift=lift, carry=carry)
     return metrics, {name: index / fps if index is not None else None for name, index in events.items()}
 
 

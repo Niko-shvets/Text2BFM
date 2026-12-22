@@ -36,6 +36,7 @@ class ValidationSession:
         self.env_seed = env_seed
         self.fps = 30
         self.models = {}
+        self.steps = {}
         self.planner_device = planner_device or llm_device
         if not checkpoints:
             raise ValueError("Select at least one pair of G checkpoints")
@@ -54,9 +55,13 @@ class ValidationSession:
                 raise ValueError("Both pairs must use the same LLM2Vec and HumEnv schema")
             if encoder == "llm2vec_qwen":
                 qwen_model = qwen_model or meta["qwen_model"]
+                self.qwen_source = meta["qwen_model"]
+            self.steps[encoder] = dict(motion=meta["step"], plan=other["step"])
             self.models[encoder] = (motion, planner)
             print(f"{encoder} · motion {meta['step']:,} · plan {other['step']:,}", flush=True)
 
+        self.text_sources = sources
+        self.schema = schema
         self.max_horizon = min(m.config.max_steps for pair in self.models.values() for m in pair)
         self.codec = load_codec(*paths, self.device)
         if llm_base:
