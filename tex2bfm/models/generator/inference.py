@@ -92,6 +92,19 @@ def prompt_inputs(prompt, events, start, vectors, qwen=None, *, temporal_mix=Fal
 
 
 @torch.inference_mode()
+def sample_plan(planner, text, inputs, horizon, *, seed, steps, cfg=1., temporal_mix=False):
+    """Sample P independently so several motion trials can use exactly the same plan."""
+    lengths = torch.tensor([horizon], device=text.device)
+    random = torch.Generator(device=text.device).manual_seed(seed)
+    plan = planner.sample(text, lengths, inputs=inputs, steps=steps, guidance=cfg,
+                          generator=random, temporal_mix=temporal_mix).latent[0]
+    plan[:, -4:].clamp_(0, 1)
+    if not torch.isfinite(plan).all():
+        raise ValueError(f"Non-finite plan for seed {seed}, CFG {cfg}")
+    return plan
+
+
+@torch.inference_mode()
 def generate(motion, codec, text, inputs, horizon, *, planner=None, plan=None, seed=12345,
              plan_seed=12346, steps=50, plan_steps=20, cfg=1., temporal_mix=False):
     if planner is not None and plan is not None:
@@ -99,10 +112,8 @@ def generate(motion, codec, text, inputs, horizon, *, planner=None, plan=None, s
     lengths = torch.tensor([horizon], device=text.device)
     arrays = {}
     if planner is not None:
-        random = torch.Generator(device=text.device).manual_seed(plan_seed)
-        plan = planner.sample(text, lengths, inputs=inputs, steps=plan_steps, guidance=cfg,
-                              generator=random, temporal_mix=temporal_mix).latent[0]
-        plan[:, -4:].clamp_(0, 1)
+        plan = sample_plan(planner, text, inputs, horizon, seed=plan_seed, steps=plan_steps,
+                           cfg=cfg, temporal_mix=temporal_mix)
     if plan is not None:
         plan = torch.as_tensor(plan, device=text.device, dtype=torch.float32)
         if plan.shape != (math.ceil(horizon / PLAN_STRIDE), PLAN_DIM) or not torch.isfinite(plan).all():
