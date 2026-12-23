@@ -67,12 +67,16 @@ class Collator:
     def geometry(self):
         return Geometry()
 
+    def plan_path(self, record_id):
+        if self.cache is not None:
+            key = sha256(record_id.encode()).hexdigest()
+            return self.cache / key[:2] / (key + ".npy")
+
     def plan(self, sample, path):
         if self.cache is None:
             data = self.geometry(sample, path)
         else:
-            key = sha256(sample["record_id"].encode()).hexdigest()
-            target = self.cache / key[:2] / (key + ".npy")
+            target = self.plan_path(sample["record_id"])
             if not target.is_file():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 tmp = target.with_suffix(f".{os.getpid()}.npy")

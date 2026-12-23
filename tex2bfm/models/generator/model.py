@@ -8,6 +8,8 @@ from torch.nn import functional as F
 from tex2bfm.models.latent_flow_cross_attention.model import GatedCrossAttention
 from tex2bfm.models.latent_flow_matching.model import FlowConfig, LatentFlowMatching
 from .losses import PLAN_STRIDE, plan_loss
+from .g2_global import GlobalPlanner
+from .g2_losses import g2_plan_loss
 
 FORMAT = "tex2bfm_generator_g_v1"
 ENCODERS = ("llm2vec_qwen", "llm2vec")
@@ -21,9 +23,13 @@ class GeneratorConfig(FlowConfig):
     stage: str = "motion"
     token_dim: int = 4096
     obs_dim: int = 358
+    g2: str | None = None
 
     def __post_init__(self):
         super().__post_init__()
+        if self.g2 is not None and (self.g2 not in ("control", "a", "b", "c")
+                                    or self.stage != "plan" or self.encoder != "llm2vec"):
+            raise ValueError("G2 requires a LLM2Vec plan model")
         if self.encoder not in ENCODERS:
             raise ValueError(f"Unknown text encoder {self.encoder}")
         if (self.stage, self.variant) not in (("motion", "B"), ("plan", "A")):
@@ -83,6 +89,7 @@ class Generator(LatentFlowMatching):
             self.token_projection = nn.Sequential(nn.LayerNorm(config.token_dim), nn.Linear(config.token_dim, width))
         for block in (*self.root_blocks, *self.motion_blocks):
             block.cross_attention = ControlLayer(config)
+        self.global_planner = GlobalPlanner(config, text_dim) if config.g2 == "c" else None
 
     def _controls(self, inputs, lengths, count):
         start = inputs["start"].to(self.latent_mean)
@@ -105,6 +112,8 @@ class Generator(LatentFlowMatching):
                               goals.masked_fill(~known, 0), known.float()), dim=-1)
         valid = spans[..., 1] > spans[..., 0]
         events = self.event_text(events.masked_fill(~valid[..., None], 0)) + self.event_features(features)
+        if self.global_planner is not None:
+            events = events + self.global_planner.inject(inputs["coarse"] / self.global_planner.scale)
         local = self.progress((weights * progress).sum(-1, keepdim=True))
         if "plan" in inputs:
             if self.config.stage != "motion":
@@ -157,12 +166,28 @@ class Generator(LatentFlowMatching):
         return global_text, (initial + local, events, bias, context)
 
     def loss(self, batch, *, cfg_dropout=.1, generator=None):
-        return super().loss(batch, cfg_dropout=cfg_dropout, generator=generator, inputs=batch["inputs"],
-                            decoded_loss=plan_loss if self.config.stage == "plan" else None,
-                            control_lengths=batch["lengths"], count=batch["latent"].shape[1])
+        inputs = batch["inputs"]
+        objective = plan_loss if self.config.stage == "plan" else None
+        if self.config.g2 in ("b", "c"):
+            objective = g2_plan_loss
+        if self.global_planner is not None:
+            inputs, nll = self.global_planner(batch["text"], inputs, batch["lengths"],
+                                              batch.get("coarse_generator", generator), target=batch["latent"])
+        total, terms = super().loss(batch, cfg_dropout=cfg_dropout, generator=generator, inputs=inputs,
+                                    decoded_loss=objective, control_lengths=batch["lengths"],
+                                    count=batch["latent"].shape[1])
+        if self.global_planner is not None:
+            return total + .1 * nll, dict(terms, global_nll=nll)
+        return total, terms
 
     def sample(self, text, lengths, *, inputs, steps=50, guidance=1., generator=None, temporal_mix=False):
         lengths = lengths.to(self.latent_mean.device)
+        if self.global_planner is not None:
+            # Keep detailed-flow noise paired with A and B at a fixed plan seed.
+            coarse = None
+            if generator is not None:
+                coarse = torch.Generator(device=lengths.device).manual_seed(generator.initial_seed() ^ 0x674C4F42)
+            inputs, _ = self.global_planner(text.to(self.latent_mean), inputs, lengths, coarse)
         count = (int(lengths.max()) + self.compression - 1) // self.compression
         phases = boundaries = None
         control_lengths = lengths
