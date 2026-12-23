@@ -126,12 +126,16 @@ class PromptAudit:
             events = dict.fromkeys(required)
         scores = dict(status, **actual, coverage=status["steps_executed"] / req.horizon)
         scores.update(prompt_scores(prompt, required, events, heading, status["completed"], self.fps))
+        check_course = any(t.startswith("walk_") for t in required) and not any(
+            t.startswith("turn_") for t in required)
+        scores["course_error"] = bool(check_course and np.abs(heading).max() >= 30)
         planned = {}
         if "plan" in sample:
             xyz = trace["body_positions"][0, self.geom.ids, 2]
             planned, angles = plan_events(sample["plan"], req.horizon, self.fps, xyz[1:3] - xyz[0])
             ps = prompt_scores(prompt, required, planned, angles, True, self.fps)
             scores.update(prefixed("p_", ps))
+            scores["p_course_error"] = bool(check_course and np.abs(angles).max() >= 30)
             scores["lost_after_plan"] = bool(ps["success"] and not scores["success"])
             if status["completed"]:
                 actual_p = self.geom(trace, path_targets(trace["qpos"]))
@@ -331,6 +335,7 @@ def parse_args(argv=None):
     p.add_argument("--output-root", type=Path, required=True)
     p.add_argument("--flow-cross", type=Path, help="Optional original Flow Cross B baseline")
     p.add_argument("--encoders", choices=ENCODERS, nargs="+", default=list(ENCODERS))
+    p.add_argument("--plan-checkpoint", type=Path, help="Override the planner for a single encoder, e.g. G2")
     p.add_argument("--suites", choices=("bones", "prompts", "control"), nargs="+",
                    default=["bones", "prompts", "control"])
     p.add_argument("--clips", default="benchmark", help="benchmark (historical 200), all or a positive integer")
@@ -341,6 +346,8 @@ def parse_args(argv=None):
         p.error("--manifest is required for Bones")
     if len(set(a.encoders)) != len(a.encoders) or (a.flow_cross and "llm2vec_qwen" not in a.encoders):
         p.error("Use distinct encoders and include llm2vec_qwen for Flow Cross")
+    if a.plan_checkpoint and len(a.encoders) != 1:
+        p.error("--plan-checkpoint needs exactly one --encoders value")
     if a.clips not in ("benchmark", "all") and not (a.clips.isdecimal() and int(a.clips) > 0):
         p.error("Invalid --clips")
     if min(a.inference_steps, a.plan_steps) < 1 or a.horizon < 2:
@@ -362,7 +369,7 @@ def run_config(a, checkpoints, hashes):
     files = {str(path.resolve()): file_sha256(path) for path in paths}
     return dict(version=1, files=files, codec_hashes=hashes, cfg=1, env_seed=42,
                 options={k: str(v.resolve()) if isinstance(v, Path) else v
-                         for k, v in vars(a).items() if k != "resume"})
+                         for k, v in vars(a).items() if k != "resume" and not (k == "plan_checkpoint" and v is None)})
 
 
 def open_session(a, checkpoints, config):
@@ -386,7 +393,7 @@ def open_session(a, checkpoints, config):
 def main(argv=None):
     a = parse_args(argv)
     out = a.output_root
-    checkpoints = {enc: tuple(a.weights / enc / kind / "best.pt" for kind in ("motion", "plan"))
+    checkpoints = {enc: (a.weights / enc / "motion/best.pt", a.plan_checkpoint or a.weights / enc / "plan/best.pt")
                    for enc in a.encoders}
     hashes = codec_hashes(a.fb_source, a.vae_checkpoint, a.vae_config)
     config = run_config(a, checkpoints, hashes)

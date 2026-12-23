@@ -1,0 +1,46 @@
+{
+  "raise_right_walk_forward": {
+    "a_then_b": ["The person raises the right hand above the head and then walks ahead.", ["raise_right","walk_forward"]],
+    "b_then_a": ["The person walks ahead and then raises the right hand above the head.", ["walk_forward","raise_right"]]
+  },
+  "raise_left_walk_backward": {
+    "a_then_b": ["The person lifts the left hand overhead and then walks backwards.", ["raise_left","walk_backward"]],
+    "b_then_a": ["The person walks backwards and then lifts the left hand overhead.", ["walk_backward","raise_left"]]
+  },
+  "rephrase_left_forward": {
+    "a_then_b": ["Having lifted the left hand overhead, the person walks forward.", ["raise_left","walk_forward"]],
+    "b_then_a": ["Having walked forward, the person lifts the left hand overhead.", ["walk_forward","raise_left"]]
+  },
+  "rephrase_right_backward": {
+    "a_then_b": ["The person starts by raising the right hand overhead. Afterwards they take steps backwards.", ["raise_right","walk_backward"]],
+    "b_then_a": ["The person starts by taking steps backwards. Afterwards they raise the right hand overhead.", ["walk_backward","raise_right"]]
+  },
+  "raise_left_turn_right": {
+    "a_then_b": ["Someone raises the left hand overhead and then turns right.", ["raise_left","turn_right"]],
+    "b_then_a": ["Someone turns right and then raises the left hand overhead.", ["turn_right","raise_left"]]
+  },
+  "raise_right_turn_left": {
+    "a_then_b": ["Someone raises the right hand overhead and then turns left.", ["raise_right","turn_left"]],
+    "b_then_a": ["Someone turns left and then raises the right hand overhead.", ["turn_left","raise_right"]]
+  },
+  "gesture": {
+    "left": ["The person lifts the left hand above the head.", ["raise_left"]],
+    "right": ["The person lifts the right hand above the head.", ["raise_right"]]
+  },
+  "locomotion": {
+    "forward": ["Someone walks straight ahead.", ["walk_forward"]],
+    "backward": ["Someone walks straight backwards.", ["walk_backward"]]
+  },
+  "turn_90": {
+    "left": ["The person turns left by 90 degrees.", ["turn_left"]],
+    "right": ["The person turns right by 90 degrees.", ["turn_right"]]
+  },
+  "turn_180": {
+    "left": ["Someone turns left by 180 degrees.", ["turn_left"]],
+    "right": ["Someone turns right by 180 degrees.", ["turn_right"]]
+  },
+  "turn_control": {
+    "left": ["Someone turns left on the spot.", ["turn_left"]],
+    "right": ["Someone turns right on the spot.", ["turn_right"]]
+  }
+}
