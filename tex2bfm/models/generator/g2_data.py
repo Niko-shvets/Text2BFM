@@ -120,7 +120,7 @@ class AuditDataset(Dataset):
     def __len__(self):
         return len(self.dataset)
 
-    def __getitem__(self, index):
+    def read_plan(self, index):
         record = self.dataset.records[index]
         # The normal G geometry cache can be reused without rereading observations.
         path = self.collate.plan_path(record.record_id)
@@ -131,7 +131,11 @@ class AuditDataset(Dataset):
             plan = self.collate.plan(sample, path_targets(sample["qpos"])).numpy()
         if plan.shape != ((record.z_length + 3) // 4, 23) or not np.isfinite(plan).all():
             raise ValueError(f"Bad cached plan for {record.record_id}")
-        return motion_tags(plan, record.z_length, record.phases)
+        return plan
+
+    def __getitem__(self, index):
+        record = self.dataset.records[index]
+        return motion_tags(self.read_plan(index), record.z_length, record.phases)
 
 
 def balance(records, tags):

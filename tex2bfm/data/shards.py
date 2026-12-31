@@ -270,14 +270,6 @@ class GroupLengthBatchSampler(BatchSampler):
         self.rank = int(rank)
         self.epoch = 0
 
-        weights = None if sampling_weights is None else np.asarray(sampling_weights, dtype=np.float64)
-        if weights is not None and (weights.shape != (len(dataset),)
-                                    or not np.isfinite(weights).all() or (weights <= 0).any()):
-            raise ValueError("sampling_weights must contain one finite positive weight per record")
-        # Weighted sampling without replacement changes item marginals, and
-        # removes the correction completely when a batch fills a whole bin.
-        self.weighted_replacement = weights is not None
-
         group_counts: dict[str, int] = defaultdict(int)
         bins: dict[tuple[int, str], list[int]] = defaultdict(list)
         for index, record in enumerate(dataset.records):
@@ -291,25 +283,28 @@ class GroupLengthBatchSampler(BatchSampler):
 
         self.bin_keys = tuple(sorted(bins))
         self.bin_indices = tuple(np.asarray(bins[key], dtype=np.int64) for key in self.bin_keys)
-        self.bin_item_probabilities = []
-        bin_masses = []
+        if sampling_weights is not None:
+            self.set_sampling_weights(sampling_weights)
+            return
         # Desired p(group) is count(group)^(-alpha). Therefore every item in
         # that group gets weight count(group)^(-(alpha + 1)). Selecting a
         # shard/length bin by its total mass and then an item by its local mass
         # preserves exactly that marginal distribution while keeping I/O local.
-        for indices in self.bin_indices:
-            item_weights = weights[indices] if weights is not None else np.asarray(
-                [
-                    group_counts[dataset.records[int(index)].group]
-                    ** (-(self.group_alpha + 1.0))
-                    for index in indices
-                ],
-                dtype=np.float64,
-            )
-            bin_masses.append(float(item_weights.sum()))
-            self.bin_item_probabilities.append(item_weights / item_weights.sum())
-        self.bin_item_probabilities = tuple(self.bin_item_probabilities)
-        self.bin_probabilities = np.asarray(bin_masses, dtype=np.float64)
+        default = [group_counts[r.group] ** (-(self.group_alpha + 1.0)) for r in dataset.records]
+        self.set_sampling_weights(default)
+        self.weighted_replacement = False
+
+    def set_sampling_weights(self, sampling_weights: Sequence[float]) -> None:
+        """Update both levels of the distribution for subsequent draws, keeping the RNG stream."""
+        weights = np.asarray(sampling_weights, dtype=np.float64)
+        if (weights.shape != (len(self.dataset),) or not np.isfinite(weights).all()
+                or (weights <= 0).any()):
+            raise ValueError("sampling_weights must contain one finite positive weight per record")
+        # Without replacement a full bin would ignore the item weights.
+        self.weighted_replacement = True
+        bins = [weights[indices] for indices in self.bin_indices]
+        self.bin_probabilities = np.array([items.sum() for items in bins])
+        self.bin_item_probabilities = tuple(items / mass for items, mass in zip(bins, self.bin_probabilities))
         self.bin_probabilities /= self.bin_probabilities.sum()
 
     def set_epoch(self, epoch: int) -> None:
