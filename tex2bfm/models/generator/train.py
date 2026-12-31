@@ -55,6 +55,22 @@ def parse_args(argv=None):
     p.add_argument("--learning-rate", type=float, default=1e-4, help="LR for new parameters")
     p.add_argument("--base-lr", type=float, default=1e-5, help="LR for restored parameters")
     p.add_argument("--best-only", action="store_true")
+    ts = p.add_argument_group("Hierarchical Thompson sampling and cluster reports")
+    ts.add_argument("--thompson", action="store_true", help="Adapt sampling to EMA failures on train clips")
+    ts.add_argument("--ts-plan-sim", action="store_true", help="Also test G2 plans using frozen Motion in HumEnv")
+    ts.add_argument("--ts-warmup", type=int, help="First update step (default: 20%% of steps, at most 5000)")
+    ts.add_argument("--ts-every", type=int, default=2000)
+    ts.add_argument("--ts-clips", type=int, default=64)
+    ts.add_argument("--ts-mix", type=float, default=.3, help="Adaptive fraction before the 4x cap")
+    ts.add_argument("--ts-clusters", type=int, default=384, help="Target total across Bones groups")
+    ts.add_argument("--ts-uniform", type=float, default=.1, help="Uniform cluster fraction")
+    ts.add_argument("--ts-prior", type=float, default=4., help="Strength of the other clusters' group prior")
+    ts.add_argument("--ts-report-clips", type=int, default=2, help="Final EMA probes per cluster and split")
+    ts.add_argument("--ts-decay", type=float, default=.95)
+    ts.add_argument("--ts-plan-steps", type=int, default=20)
+    ts.add_argument("--ts-motion-steps", type=int, default=50)
+    ts.add_argument("--ts-cfg", type=float, default=1.)
+    ts.add_argument("--ts-margin", type=float, default=.03, help="Allowed excess HumEnv rollout loss")
     a = p.parse_args(argv)
     if a.g2:
         if a.stage not in (None, "plan") or a.encoder not in (None, "llm2vec") or a.init_checkpoint:
@@ -79,6 +95,22 @@ def parse_args(argv=None):
         p.error("--qwen-model is only valid for llm2vec_qwen")
     if a.steps is None:
         a.steps = 5000 if a.init_checkpoint else 20000
+    if a.ts_plan_sim and not (a.thompson and a.g2):
+        p.error("--ts-plan-sim requires --thompson and --g2")
+    if a.thompson:
+        a.plan_cache = a.plan_cache or Path("runs/generator/geometry")
+        if a.ts_warmup is None:
+            a.ts_warmup = max(1, min(5000, a.steps // 5))
+        if (min(a.ts_warmup, a.ts_every, a.ts_clips, a.ts_plan_steps, a.ts_motion_steps) < 1
+                or a.ts_clusters < 1 or a.ts_report_clips < 0
+                or not math.isfinite(a.ts_prior) or a.ts_prior < 0
+                or not 0 <= a.ts_uniform < 1 or not 0 < a.ts_mix < 1 - a.ts_uniform
+                or not 0 < a.ts_decay <= 1
+                or not math.isfinite(a.ts_cfg) or a.ts_cfg < 1
+                or not math.isfinite(a.ts_margin) or a.ts_margin < 0):
+            p.error("Invalid Thompson sampling options")
+        if not a.prepare_only and a.ts_warmup >= a.steps:
+            p.error("--ts-warmup must leave at least one subsequent training step")
     if (min(a.steps, a.batch_size, a.accumulate, a.val_every, a.val_clips, a.stats_clips) < 1
             or min(a.num_workers, a.warmup_steps) < 0 or not 0 <= a.seed < 2**32
             or not 0 <= a.val_seed < 2**32
@@ -161,6 +193,8 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
         raise ValueError("G requires nonempty captions")
     text_cache = a.text_cache or a.output_root / "llm2vec.safetensors"
     dev, choices = None, {}
+    if a.g2 or a.thompson:
+        directory = a.g2_cache / f"v1_{schema.model_hash}_{manifest_hash}_{config.max_steps}"
     if a.g2:
         from .g2_data import audit_train, augmentations, augment_batch, take_name, use_caption_timeline
         from .g2_eval import DEV, DevRollouts, captions as dev_captions, reserved_texts
@@ -168,7 +202,6 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
         from tex2bfm.evaluation.probes import load_probes
         from tex2bfm.models.latent_diffusion.text import caption_index
 
-        directory = a.g2_cache / f"v1_{schema.model_hash}_{manifest_hash}_{config.max_steps}"
         balanced, summary = audit_train(train, collate, directory, a.num_workers)
         choices = augmentations(train, val, phases, reserved_texts())
         captions.extend(t for texts in choices.values() for t in texts)
@@ -189,6 +222,11 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
                                 local_files_only=a.local_files_only)
     vectors = load_or_encode(text_cache, captions, encoder, 16)
     del encoder
+    if a.thompson:
+        from .clusters import cluster_index
+
+        cluster_path, clusters = cluster_index(train, val, collate, a.num_workers, vectors, directory, a.ts_clusters)
+        print(f"Thompson · {len(np.unique(clusters.train))} train clusters · {cluster_path}", flush=True)
     if a.prepare_only:
         print("G2 cache ready", flush=True)
         return
@@ -238,13 +276,28 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
         dev = DevRollouts(a, env, device, meta, vectors)
         meta["g2"] = dict(variant=a.g2, motion_step=dev.motion_step, motion_sha256=file_sha256(a.motion_checkpoint),
                           frozen_codec=dev.hashes, dev_sha256=file_sha256(DEV), dev_seeds=list(dev.seeds),
-                          weights=WEIGHTS if a.g2 in ("b", "c") else {}, sampling=str(directory / "sampling.json"))
+                          weights=WEIGHTS if a.g2 in ("b", "c") else {},
+                          sampling=str(directory / "sampling.json"))
         print(f"G2-{a.g2} · frozen Motion {dev.motion_step} · CFG {a.dev_cfg}", flush=True)
+    if a.thompson:
+        from .cluster_report import report_probes, report_splits, representatives, write_summary
+        from .thompson import ThompsonSampler, TrainProbes
 
-    def loss(net, raw, random, mode, coarse=None):
+        policy = ThompsonSampler(sampler, clusters.train, a.seed + 4, a.ts_mix, a.ts_decay,
+                                 uniform=a.ts_uniform, prior=a.ts_prior)
+        probes = TrainProbes(a, train, collate, vectors, device, env, codec, dev)
+        meta["thompson"] = dict(index=str(cluster_path), arms=len(policy.names),
+                                control="vae" if motion else "frozen_motion" if a.ts_plan_sim else "kinematic")
+
+    def loss(net, raw, random, mode, coarse=None, *, prepared=None, per_clip=False):
         if choices and mode == "train":
             raw = augment_batch(raw, choices, augmentation)
-        batch = codec.prepare(raw) if motion else dict(latent=raw["plan"].to(device), lengths=raw["lengths"].to(device))
+        if prepared is not None:
+            batch = dict(prepared)
+        elif motion:
+            batch = codec.prepare(raw)
+        else:
+            batch = dict(latent=raw["plan"].to(device), lengths=raw["lengths"].to(device))
         batch["text"] = vectors.batch(raw["text"], device)
         batch["inputs"], batch["target_spans"] = training_inputs(
             raw, phases, vectors, device, controls, mode, motion=motion,
@@ -254,22 +307,56 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
         if a.g2 == "c":
             batch["coarse_generator"] = coarse if coarse is not None else coarse_noise
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            return net.loss(batch, cfg_dropout=.1 if mode == "train" else 0., generator=random)
+            return net.loss(batch, cfg_dropout=.1 if mode == "train" else 0., generator=random,
+                            return_clip_flow=per_clip)
 
     @torch.no_grad()
-    def validate():
+    def validate(loader, *, per_clip=False):
         total = {"flow": 0., "oracle_flow": 0.}
         streams = {key: torch.Generator(device=device).manual_seed(a.val_seed) for key in total}
         coarse = {key: torch.Generator(device=device).manual_seed(a.val_seed + 3) for key in total}
-        for raw in validation:
+        values = {key: [] for key in total}
+        for raw in loader:
+            prepared = codec.prepare(raw) if per_clip and motion else None
             for key, mode in (("flow", "text"), ("oracle_flow", "oracle")):
-                _, terms = loss(ema.module, raw, streams[key], mode, coarse[key])
-                total[key] += float(terms["flow"]) * len(raw["lengths"])
+                _, terms = loss(ema.module, raw, streams[key], mode, coarse[key],
+                                prepared=prepared, per_clip=per_clip)
+                if per_clip:
+                    values[key].append(terms["clip_flow"].float().cpu().numpy())
+                else:
+                    total[key] += float(terms["flow"]) * len(raw["lengths"])
+        if per_clip:
+            return {key: np.concatenate(parts) for key, parts in values.items()}
         return {key: value / len(val_idx) for key, value in total.items()}
+
+    def cluster_summary(split, step):
+        final = step == a.steps
+        ds = train if split == "train" else val
+        labels = getattr(clusters, split)
+        if final:
+            indices = range(len(ds))
+        else:
+            nearest = representatives(labels, clusters.val_distance)
+            indices = set(val_idx).union(nearest.values())
+        indices = sorted(indices, key=lambda i: (ds.records[i].shard, ds.records[i].z_length, i))
+        workers = a.num_workers if final else 0
+        data = DataLoader(Subset(ds, indices), batch_size=a.batch_size, collate_fn=collate, num_workers=workers,
+                          multiprocessing_context="spawn" if workers else None,
+                          generator=torch.Generator().manual_seed(a.val_seed))
+        errors = validate(tqdm(data, desc=f"Cluster flow · {split}"), per_clip=True)
+        checks = []
+        if final and a.ts_report_clips:
+            ids = report_probes(labels, a.ts_report_clips, a.val_seed)
+            evaluator = TrainProbes(a, ds, collate, vectors, device, env, codec, dev)
+            rows = evaluator.evaluate(ema.module, tqdm(ids, desc=f"Cluster probes · {split}"), report_seed=a.val_seed)
+            checks = zip(ids, rows, strict=True)
+        path = write_summary(out, step, split, ds, clusters, indices, errors, checks)
+        tqdm.write(f"Cluster report · {path}")
 
     out = a.output_root
     out.mkdir(exist_ok=True, parents=True)
     (out / "run_config.json").write_text(json.dumps(meta, indent=2) + "\n")
+    validation_number = 0
     best = math.inf
     best_dev = {"plan_score": (-math.inf, -math.inf), "prompt_score": (-math.inf, -math.inf)}
     with (out / "metrics.jsonl").open("x") as log:
@@ -286,12 +373,23 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
             opt.step()
             schedule.step()
             ema.update_parameters(model)
+            if (a.thompson and a.ts_warmup <= step < a.steps
+                    and (step - a.ts_warmup) % a.ts_every == 0):
+                indices = policy.probes(a.ts_clips)
+                trials = probes.evaluate(ema.module, indices)
+                failed = [trial["failed"] for trial in trials]
+                arms = policy.update(indices, failed)
+                feedback = dict(step=step, failed=sum(failed), trials=len(indices), arms=arms, probes=trials)
+                with (out / "thompson.jsonl").open("a") as history:
+                    print(json.dumps(feedback, allow_nan=False), file=history)
+                tqdm.write(f"Thompson {a.stage} step {step}: {sum(failed)}/{len(indices)} train failures")
             if step == 1 or step % 50 == 0 or step == a.steps:
                 metrics = {k: float(v) for k, v in totals.items()}
                 row = dict(type="train", step=step, lr=rates, grad_norm=float(norm), **metrics)
                 print(json.dumps(row, allow_nan=False), file=log, flush=True)
             if step % a.val_every == 0 or step == a.steps:
-                metrics = validate()
+                validation_number += 1
+                metrics = validate(validation)
                 if dev is not None:
                     scores, trials = dev.evaluate(ema.module)
                     metrics.update(scores)
@@ -316,6 +414,12 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
                             path = out / f"best_{metric.removesuffix('_score')}.pt"
                             save_checkpoint(path, dict(payload, best_metric=metric))
                     save_checkpoint(out / "last.pt", dict(payload, best_metric="last"))
+                if a.thompson:
+                    if step == a.steps:
+                        # Free the training worker pool before opening the full split loaders.
+                        del batches
+                    for split in report_splits(validation_number, step == a.steps):
+                        cluster_summary(split, step)
 
 
 def main(argv=None):

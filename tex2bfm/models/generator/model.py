@@ -165,7 +165,7 @@ class Generator(LatentFlowMatching):
             context = tokens, ~valid, dropped
         return global_text, (initial + local, events, bias, context)
 
-    def loss(self, batch, *, cfg_dropout=.1, generator=None):
+    def loss(self, batch, *, cfg_dropout=.1, generator=None, return_clip_flow=False):
         inputs = batch["inputs"]
         objective = plan_loss if self.config.stage == "plan" else None
         if self.config.g2 in ("b", "c"):
@@ -174,7 +174,8 @@ class Generator(LatentFlowMatching):
             inputs, nll = self.global_planner(batch["text"], inputs, batch["lengths"],
                                               batch.get("coarse_generator", generator), target=batch["latent"])
         total, terms = super().loss(batch, cfg_dropout=cfg_dropout, generator=generator, inputs=inputs,
-                                    decoded_loss=objective, control_lengths=batch["lengths"],
+                                    decoded_loss=objective, return_clip_flow=return_clip_flow,
+                                    control_lengths=batch["lengths"],
                                     count=batch["latent"].shape[1])
         if self.global_planner is not None:
             return total + .1 * nll, dict(terms, global_nll=nll)

@@ -58,7 +58,8 @@ class LatentFlowMatching(LatentMotionBackbone):
             condition = torch.cat((self.null_text.expand_as(condition), condition))
         return condition, None
 
-    def loss(self, batch, *, cfg_dropout=.1, generator=None, command_loss=None, decoded_loss=None, **text_options):
+    def loss(self, batch, *, cfg_dropout=.1, generator=None, command_loss=None, decoded_loss=None,
+             return_clip_flow=False, **text_options):
         latent, lengths = batch["latent"], batch["lengths"]
         frames = interval_frames(lengths, latent.shape[1], self.compression)
         mask = frames > 0
@@ -70,7 +71,10 @@ class LatentFlowMatching(LatentMotionBackbone):
         dropped = torch.rand(len(latent), device=latent.device, generator=generator) < cfg_dropout
         condition, context = self.text_condition(batch["text"], dropped=dropped, **text_options)
         velocity, root = self(state, time, condition, lengths, context=context)
-        losses = {"flow": clip_mean((velocity - target).square(), mask).mean()}
+        flow = clip_mean((velocity - target).square(), mask)
+        losses = {"flow": flow.mean()}
+        if return_clip_flow:
+            losses["clip_flow"] = flow.detach()
         total = losses["flow"]
         if root is not None:
             losses.update(self.root_losses(root, batch["root"], frames, mask))
