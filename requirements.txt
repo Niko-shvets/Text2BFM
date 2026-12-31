@@ -1,0 +1,8 @@
+
+-e .[text,llm2vec,video]
+
+
+PyYAML>=6
+Pillow>=10
+matplotlib>=3.8
+ipykernel>=6
