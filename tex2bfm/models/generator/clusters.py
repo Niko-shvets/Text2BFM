@@ -86,6 +86,7 @@ def features(train, val, collate, workers, vectors):
             offset += len(batch)
         ds.close()
     keys = torch.tensor([vectors.indices[r.text] for ds in (train, val) for r in ds.records])
+    print("Thompson · fitting PCA on train and projecting features", flush=True)
     fit = torch.from_numpy(np.random.default_rng(42).permutation(len(train))[:8192])
     ids = torch.arange(len(keys))
     with torch.random.fork_rng(devices=[]):
@@ -113,7 +114,7 @@ def fit_clusters(train, val, x, budget):
         counts[np.argmax(np.where(counts < limits, np.sqrt(support) / (counts + 1), -1))] += 1
     labels = np.empty(len(x), dtype=object)
     distances = np.zeros(len(x), dtype=np.float32)
-    for group, k in zip(names, counts):
+    for group, k in tqdm(zip(names, counts), total=len(names), desc="Thompson K-means", unit="group"):
         ids = groups[group]
         data = x[ids]
         centers = data.mean(0, keepdims=True)

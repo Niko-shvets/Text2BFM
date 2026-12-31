@@ -5,6 +5,10 @@ from dataclasses import asdict
 import json
 import math
 from pathlib import Path
+import sys
+
+if __name__ == "__main__" and not {"-h", "--help"}.intersection(sys.argv[1:]):
+    print("Generator · importing PyTorch and training modules", flush=True)
 
 import numpy as np
 import torch
@@ -150,8 +154,11 @@ def fit_plan(loader, model):
 
 
 def run(a):
+    print(f"Generator · {a.stage} {a.encoder} · {a.device} · initializing HumEnv", flush=True)
     from humenv import HumEnv
 
+    if a.init_checkpoint:
+        print(f"Loading initial checkpoint · {a.init_checkpoint}", flush=True)
     parent = torch.load(a.init_checkpoint, weights_only=True, map_location="cpu") if a.init_checkpoint else None
     config = configuration(a, parent)
     device = torch.device(a.device)
@@ -160,8 +167,11 @@ def run(a):
         schema = humenv_schema(env, config.fps)
         if a.g2 and config.max_steps < a.dev_horizon:
             raise ValueError("G2 dev horizon exceeds model max_steps")
-        train, val = open_datasets(a.cache_manifest, config.max_steps, include_text_features=qwen)
+        print(f"Reading train and val manifest · {a.cache_manifest}", flush=True)
+        train, val = open_datasets(a.cache_manifest, config.max_steps, include_text_features=qwen,
+                                   show_progress=True)
         with closing(train), closing(val):
+            print(f"Dataset ready · {len(train)} train · {len(val)} val · loading models", flush=True)
             train_generator(a, config, device, schema, train, val, parent, env)
 
 
@@ -183,6 +193,7 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
     model = Generator(config, dim, OnlineTextEncoder.global_dim, stride)
     restored = initialize(model, parent) if parent else set()
     model.to(device)
+    print("Preparing manifest hash and phase captions", flush=True)
     manifest_hash = file_sha256(a.cache_manifest)
     cache = a.plan_cache / f"v1_{schema.model_hash}_{manifest_hash}" if a.plan_cache else None
     collate = Collator(config, schema, stride, with_plan=not a.without_plan, cache=cache)
@@ -202,6 +213,7 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
         from tex2bfm.evaluation.probes import load_probes
         from tex2bfm.models.latent_diffusion.text import caption_index
 
+        print(f"G2 · checking sampling cache · {directory}", flush=True)
         balanced, summary = audit_train(train, collate, directory, a.num_workers)
         choices = augmentations(train, val, phases, reserved_texts())
         captions.extend(t for texts in choices.values() for t in texts)
@@ -220,11 +232,13 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
     encoder = OnlineTextEncoder(global_encoder="llm2vec", llm2vec_device=a.text_device or a.device,
                                 llm2vec_base=a.llm2vec_base, llm2vec_adapter=a.llm2vec_adapter,
                                 local_files_only=a.local_files_only)
+    print(f"Loading or encoding text vectors · {text_cache}", flush=True)
     vectors = load_or_encode(text_cache, captions, encoder, 16)
     del encoder
     if a.thompson:
         from .clusters import cluster_index
 
+        print(f"Thompson · checking cluster index · {directory}", flush=True)
         cluster_path, clusters = cluster_index(train, val, collate, a.num_workers, vectors, directory, a.ts_clusters)
         print(f"Thompson · {len(np.unique(clusters.train))} train clusters · {cluster_path}", flush=True)
     if a.prepare_only:
@@ -239,7 +253,7 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
         if motion:
             fit_normalization(loader, model, codec, schema)
         else:
-            fit_plan(loader, model)
+            fit_plan(tqdm(loader, desc="Fitting plan normalization"), model)
         train.close()
 
     weights = np.array([bool(r.phases) for r in train.records])
@@ -273,6 +287,7 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
         meta["init_sha256"] = file_sha256(a.init_checkpoint)
         parent.clear()
     if a.g2:
+        print(f"G2 · loading frozen Motion and codec · {a.motion_checkpoint}", flush=True)
         dev = DevRollouts(a, env, device, meta, vectors)
         meta["g2"] = dict(variant=a.g2, motion_step=dev.motion_step, motion_sha256=file_sha256(a.motion_checkpoint),
                           frozen_codec=dev.hashes, dev_sha256=file_sha256(DEV), dev_seeds=list(dev.seeds),

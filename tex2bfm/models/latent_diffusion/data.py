@@ -15,8 +15,10 @@ from tex2bfm.evaluation.compare import signed_heading
 from .model import clip_mean
 
 
-def open_datasets(manifest, max_steps, *, include_text_features=False):
-    train, val, physical = open_generator_datasets(manifest, max_steps + 1, include_text_features=include_text_features)
+def open_datasets(manifest, max_steps, *, include_text_features=False, show_progress=False):
+    train, val, physical = open_generator_datasets(manifest, max_steps + 1,
+                                                   include_text_features=include_text_features,
+                                                   show_progress=show_progress)
     for dataset in (train, val):
         dataset.records = [record for record in dataset.records if 1 <= record.z_length <= max_steps]
         if not len(dataset):

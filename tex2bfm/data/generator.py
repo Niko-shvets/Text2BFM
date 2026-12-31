@@ -63,9 +63,12 @@ class GeneratorShardDataset(LazyMotionShardDataset):
         return state
 
 
-def open_generator_datasets(manifest, max_frames, *, load_phases=False, include_text_features=True):
+def open_generator_datasets(manifest, max_frames, *, load_phases=False, include_text_features=True,
+                            show_progress=False):
     options = dict(load_phases=load_phases, include_text_features=include_text_features)
     train = GeneratorShardDataset(manifest, "train", max_frames, **options)
+    if show_progress:
+        print(f"Manifest · {len(train)} train records · reading val", flush=True)
     val = GeneratorShardDataset(manifest, "val", max_frames, **options)
     seen = set()
     sources = []
@@ -89,7 +92,15 @@ def open_generator_datasets(manifest, max_frames, *, load_phases=False, include_
     physical_fields = {"qpos_values", "qpos_offsets", "qvel_values", "qvel_offsets"}
     observation_fields = {"observation_values", "observation_offsets"}
     physical_shards = set()
-    for shard in sorted(shard_names):
+    shards = sorted(shard_names)
+    if show_progress:
+        from tqdm.auto import tqdm
+
+        print(f"Manifest · {len(val)} val records · checking {len(shards)} HDF5 shards", flush=True)
+        shards = tqdm(shards, desc="Checking HDF5 shards", unit="shard")
+    for shard in shards:
+        if show_progress:
+            shards.set_postfix_str(shard, refresh=False)
         path = train.cache_dir / shard
         with h5py.File(path, "r") as handle:
             fields = set(handle)
