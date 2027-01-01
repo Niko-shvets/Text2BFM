@@ -123,9 +123,8 @@ class AuditDataset(Dataset):
     def read_plan(self, index):
         record = self.dataset.records[index]
         # The normal G geometry cache can be reused without rereading observations.
-        path = self.collate.plan_path(record.record_id)
-        if path is not None and path.is_file():
-            plan = np.load(path, allow_pickle=False)
+        if self.collate.cache is not None:
+            plan = self.collate.cache.read(record.shard, record.record_id)
         else:
             sample = self.dataset[index]
             plan = self.collate.plan(sample, path_targets(sample["qpos"])).numpy()

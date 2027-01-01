@@ -27,6 +27,7 @@ from tex2bfm.text.online import LLM2VEC_ADAPTER, LLM2VEC_BASE, OnlineTextEncoder
 from .checkpoint import initialize
 from .data import Collator, training_inputs
 from .model import ENCODERS, FORMAT, PLAN_DIM, PLAN_STRIDE, Generator, GeneratorConfig
+from .plan_cache import prepare_cache
 
 
 def parse_args(argv=None):
@@ -195,7 +196,10 @@ def train_generator(a, config, device, schema, train, val, parent, env=None):
     model.to(device)
     print("Preparing manifest hash and phase captions", flush=True)
     manifest_hash = file_sha256(a.cache_manifest)
-    cache = a.plan_cache / f"v1_{schema.model_hash}_{manifest_hash}" if a.plan_cache else None
+    cache = None
+    if a.plan_cache and (not a.without_plan or a.thompson):
+        cache = prepare_cache(a.plan_cache, schema.model_hash, manifest_hash, config.max_steps,
+                              train, val, workers=a.num_workers)
     collate = Collator(config, schema, stride, with_plan=not a.without_plan, cache=cache)
     phases = phase_captions(a.cache_manifest, train, val)
     captions = [r.text for ds in (train, val) for r in ds.records]

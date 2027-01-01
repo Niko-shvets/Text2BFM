@@ -25,6 +25,7 @@ class GeneratorShardDataset(LazyMotionShardDataset):
 
     def __getitem__(self, index):
         item = super().__getitem__(index)
+        item["shard"] = self.records[int(index)].shard
         name = item["task_name"] = item["record_id"]
         fields = [key for key in ("observation", "qpos", "qvel") if key in item]
         lengths = {len(item[key]) for key in fields}

@@ -1,7 +1,5 @@
 """Frame-aligned training targets. Never read Qwen shard fields in pooled mode."""
 from functools import cached_property
-from hashlib import sha256
-import os
 
 import numpy as np
 import torch
@@ -67,22 +65,11 @@ class Collator:
     def geometry(self):
         return Geometry()
 
-    def plan_path(self, record_id):
-        if self.cache is not None:
-            key = sha256(record_id.encode()).hexdigest()
-            return self.cache / key[:2] / (key + ".npy")
-
     def plan(self, sample, path):
         if self.cache is None:
             data = self.geometry(sample, path)
         else:
-            target = self.plan_path(sample["record_id"])
-            if not target.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                tmp = target.with_suffix(f".{os.getpid()}.npy")
-                np.save(tmp, self.geometry(sample, path))
-                tmp.replace(target)
-            data = np.load(target, allow_pickle=False)
+            data = self.cache.read(sample["shard"], sample["record_id"])
         if data.shape != ((len(path) - 2) // PLAN_STRIDE + 1, PLAN_DIM) or not np.isfinite(data).all():
             raise ValueError(f"Bad plan for {sample['record_id']}")
         return torch.from_numpy(data)
